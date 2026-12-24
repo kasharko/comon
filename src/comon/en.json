@@ -1,0 +1,5 @@
+{
+  "probe.demo": "Synthetic demo (offline)",
+  "metric.connect": "Connection time",
+  "metric.total": "Total time"
+}

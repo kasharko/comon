@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "CoMon"
+version = "0.1.0"
+description = "Offline synthetic home network diagnostics demo"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+comon = "comon.cli:main"
+
+[tool.setuptools.package-data]
+comon = ["en.json"]
+
+[dependency-groups]
+dev = ["mypy==1.16.1", "pytest==8.4.1", "ruff==0.12.2"]
+
+[tool.ruff]
+extend-exclude = ["build-codex", "build"]
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers"
+markers = [
+    "live: explicitly enabled live network tests",
+    "browser: requires a provisioned browser",
+]

@@ -1,0 +1,52 @@
+name: checks
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.12", "3.13"]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.8.22"
+      - name: Bootstrap missing uv lock
+        if: hashFiles('uv.lock') == ''
+        run: uv lock
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lock-${{ matrix.os }}-${{ matrix.python }}
+          path: uv.lock
+      - run: uv sync --locked --group dev
+      - run: uv run --locked ruff format --check .
+      - run: uv run --locked ruff check .
+      - run: uv run --locked mypy src
+      - run: uv run --locked pytest -m "not live and not browser"
+      - run: uv build --wheel --out-dir build-codex
+      - name: Check core wheel outside checkout
+        run: |
+          scratch=$(mktemp -d)
+          python -m venv "$scratch/venv"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            source "$scratch/venv/Scripts/activate"
+          else
+            source "$scratch/venv/bin/activate"
+          fi
+          python -m pip install --no-index build-codex/*.whl
+          cp -r tests "$scratch/"
+          cd "$scratch"
+          python -m pip show -f comon
+          python -m comon --help
+          comon demo
+          python -m unittest discover -s tests -v
