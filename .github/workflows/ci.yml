@@ -6,6 +6,7 @@ permissions:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
         python: ["3.12", "3.13"]
@@ -37,7 +38,7 @@ jobs:
           else
             source "$scratch/venv/bin/activate"
           fi
-          uv pip install --offline --require-hashes -r build-codex/core.txt
+          uv pip install --require-hashes -r build-codex/core.txt
           python -m pip install --no-index build-codex/*.whl
           cp -r tests "$scratch/"
           cd "$scratch"
