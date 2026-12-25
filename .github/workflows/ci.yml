@@ -20,14 +20,7 @@ jobs:
           python-version: ${{ matrix.python }}
       - uses: astral-sh/setup-uv@v6
         with:
-          version: "0.8.22"
-      - name: Bootstrap missing uv lock
-        if: hashFiles('uv.lock') == ''
-        run: uv lock
-      - uses: actions/upload-artifact@v4
-        with:
-          name: lock-${{ matrix.os }}-${{ matrix.python }}
-          path: uv.lock
+          version: "0.14.0"
       - run: uv sync --locked --group dev
       - run: uv run --locked ruff format --check .
       - run: uv run --locked ruff check .
@@ -36,6 +29,7 @@ jobs:
       - run: uv build --wheel --out-dir build-codex
       - name: Check core wheel outside checkout
         run: |
+          uv export --locked --no-dev --no-emit-project -o build-codex/core.txt
           scratch=$(mktemp -d)
           python -m venv "$scratch/venv"
           if [[ "$RUNNER_OS" == Windows ]]; then
@@ -43,6 +37,7 @@ jobs:
           else
             source "$scratch/venv/bin/activate"
           fi
+          uv pip install --offline --require-hashes -r build-codex/core.txt
           python -m pip install --no-index build-codex/*.whl
           cp -r tests "$scratch/"
           cd "$scratch"

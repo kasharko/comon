@@ -1,0 +1,41 @@
+{
+  "session": {
+    "device_id": "00000000-0000-4000-8000-000000000001",
+    "session_id": "00000000-0000-4000-8000-000000000002",
+    "config_hash": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "synthetic": true,
+    "os_version": "fixture",
+    "preset_version": "1",
+    "schema_version": "1.0",
+    "app_version": "0.1.0"
+  },
+  "sequence": 1,
+  "probe_id": "demo",
+  "outcome": "tls_error",
+  "last_stage": "connected",
+  "metrics": [
+    {"id": "demo.connect", "unit": "ms", "value": 0},
+    {"id": "demo.total", "unit": "ms", "value": null}
+  ],
+  "probe_version": "1",
+  "timing": {
+    "scheduled_utc": "2000-01-01T00:00:00Z",
+    "start_utc": "2000-01-01T00:01:00Z",
+    "finish_utc": "2000-01-01T00:00:58.015000Z",
+    "duration_ms": 15,
+    "lateness_ms": 0,
+    "flags": ["clock_jump", "suspend_resume", "sync_unknown"]
+  },
+  "connection": {
+    "target_id": "fixture",
+    "arm": "reuse",
+    "selected_ip": "2001:db8::1",
+    "family": 6,
+    "interface": "test-ü",
+    "connection_id": "A",
+    "reused": false,
+    "idle_ms": 0
+  },
+  "attempt": 1,
+  "retry_of_sequence": null
+}

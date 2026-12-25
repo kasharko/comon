@@ -15,10 +15,11 @@ def main() -> None:
     commands.add_parser("demo", help="Run one synthetic operation offline")
     parser.parse_args()
 
-    session = asyncio.run(run_demo(SyntheticProbe(FakeClock())))
-    spec = REGISTRY[session.probe_id]
+    observation = asyncio.run(run_demo(SyntheticProbe(FakeClock())))
+    spec = REGISTRY[observation.probe_id]
     catalog = files("comon").joinpath("en.json")
     labels = json.loads(catalog.read_text(encoding="utf-8"))
     print(labels[spec.label_key])
+    values = observation.values
     for metric in spec.metrics:
-        print(f"{labels[metric.label_key]} = {session.values[metric.id]} {metric.unit}")
+        print(f"{labels[metric.label_key]} = {values[metric.id]} {metric.unit}")

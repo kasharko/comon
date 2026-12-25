@@ -3,6 +3,10 @@
 from dataclasses import dataclass
 from typing import Protocol
 
+from .timing import FakeClock, Reading
+
+__all__ = ["REGISTRY", "FakeClock", "Metric", "Probe", "ProbeSpec", "SyntheticProbe"]
+
 
 @dataclass(frozen=True)
 class Metric:
@@ -25,6 +29,7 @@ class ProbeSpec:
     network_bytes: int
     storage_bytes: int
     retention: str
+    version: str
 
 
 REGISTRY = {
@@ -42,29 +47,26 @@ REGISTRY = {
         network_bytes=0,
         storage_bytes=0,
         retention="memory",
+        version="1",
     )
 }
 
 
 class Probe(Protocol):
+    def read_clock(self) -> Reading: ...
     def describe(self) -> ProbeSpec: ...
     def available(self) -> bool: ...
     async def measure(self) -> dict[str, int]: ...
     async def close(self) -> None: ...
 
 
-@dataclass
-class FakeClock:
-    now_ms: int = 0
-
-    def advance(self, milliseconds: int) -> None:
-        self.now_ms += milliseconds
-
-
 class SyntheticProbe:
     def __init__(self, clock: FakeClock) -> None:
         self._clock = clock
         self._closed = False
+
+    def read_clock(self) -> Reading:
+        return self._clock.read()
 
     def describe(self) -> ProbeSpec:
         return REGISTRY["demo"]

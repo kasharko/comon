@@ -29,7 +29,7 @@ def audit(event, args):
 sys.addaudithook(audit)
 with patch.object(threading.Thread, "start", side_effect=AssertionError), \\
      patch.object(asyncio.BaseEventLoop, "create_task", side_effect=AssertionError):
-    import comon, comon.cli, comon.probes, comon.service, comon.__main__
+    import comon, comon.interchange, comon.cli, comon.probes, comon.service, comon.__main__
 """,
         )
         self.assertEqual(result.returncode, 0, result.stderr)

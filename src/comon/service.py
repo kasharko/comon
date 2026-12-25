@@ -1,21 +1,29 @@
-from dataclasses import dataclass, field
-from typing import Literal
+from uuid import uuid4
 
+from .observations import Arm, Connection, Observation, Outcome, Session, Stage
 from .probes import Probe
+from .timing import Timing
 
 
-@dataclass(frozen=True)
-class DemoSession:
-    probe_id: str
-    values: dict[str, int]
-    synthetic: Literal[True] = field(default=True, init=False)
-
-
-async def run_demo(probe: Probe) -> DemoSession:
-    """Run a single synthetic operation and release the probe."""
+async def run_demo(probe: Probe) -> Observation:
+    """Run one synthetic attempt with a disposable in-memory device ID."""
     try:
         if not probe.available():
             raise RuntimeError("Demo probe unavailable")
-        return DemoSession(probe.describe().id, await probe.measure())
+        spec = probe.describe()
+        session = Session(
+            uuid4(), {"probe": spec.id}, synthetic=True, preset_version="1"
+        )
+        start = probe.read_clock()
+        values = await probe.measure()
+        timing = Timing.capture(start, start, probe.read_clock())
+        return session.observe(
+            spec,
+            Outcome.SUCCESS,
+            Stage.COMPLETE,
+            values,
+            timing=timing,
+            connection=Connection("demo", Arm.CONTROL),
+        )
     finally:
         await probe.close()
