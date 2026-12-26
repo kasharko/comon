@@ -28,6 +28,15 @@ jobs:
       - run: uv run --locked mypy src
       - run: uv run --locked pytest -m "not live and not browser"
       - run: uv build --wheel --out-dir build-codex
+      - if: matrix.python == '3.13'
+        run: uv run --locked python tests/transfer.py export build-codex/transfer
+      - uses: actions/upload-artifact@v4
+        if: matrix.python == '3.13'
+        with:
+          name: synthetic-${{ runner.os }}
+          path: build-codex/transfer/
+          if-no-files-found: error
+          retention-days: 1
       - name: Check core wheel outside checkout
         run: |
           uv export --locked --no-dev --no-emit-project -o build-codex/core.txt
@@ -46,3 +55,27 @@ jobs:
           python -m comon --help
           comon demo
           python -m unittest discover -s tests -v
+
+  transfer:
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            source: Windows
+          - os: windows-latest
+            source: Linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.14.0"
+      - uses: actions/download-artifact@v4
+        with:
+          name: synthetic-${{ matrix.source }}
+          path: build-codex/transfer
+      - run: uv run --locked python tests/transfer.py import build-codex/transfer

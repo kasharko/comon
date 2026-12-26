@@ -118,6 +118,12 @@ def connection(directory: Path) -> Iterator[tuple[sqlite3.Connection, bool]]:
             if not owner:
                 db.execute("PRAGMA query_only = ON")
             _initialize(db, directory, owner)
+            # Offline copies keep their original status, even for a live snapshot.
+            if db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name='import_manifest'"
+            ).fetchone():
+                db.execute("PRAGMA query_only = ON")
+                owner = False
             # A snapshot held by an exporter must not block the next commit.
             if owner and db.execute("PRAGMA journal_mode = WAL").fetchone()[0] != "wal":
                 raise RuntimeError("Recording requires SQLite write-ahead logging")

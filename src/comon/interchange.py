@@ -34,8 +34,7 @@ def _check_version(data: object) -> None:
         )
 
 
-def _validate(record: Observation) -> None:
-    metadata = record.session
+def _validate_metadata(metadata: SessionMetadata) -> None:
     if metadata.device_id.version != 4 or metadata.session_id.version != 4:
         raise ValueError("Expected random device and session UUIDs")
     if not re.fullmatch("[0-9a-f]{64}", metadata.config_hash):
@@ -46,6 +45,10 @@ def _validate(record: Observation) -> None:
         or metadata.preset_version == ""
     ):
         raise ValueError("Missing version metadata")
+
+
+def _validate(record: Observation) -> None:
+    _validate_metadata(record.session)
     prior = record.retry_of_sequence
     if not 1 <= record.attempt <= record.sequence or (record.attempt == 1) != (
         prior is None

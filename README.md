@@ -214,6 +214,38 @@ export is capped at 1 GiB. CoMon checks the destination's free space and
 publishes the directory in one rename without replacing an existing path.
 A process crash can leave a private `.comon-*` staging directory.
 
+## Import a recording for offline inspection
+
+Use the three-file export from the previous example and choose a new
+destination outside it. Run this synchronous operation outside the event loop.
+
+```sh
+uv run --locked python - <<'PY'
+from pathlib import Path
+from comon.storage import open_store
+from comon.storage.importer import import_session
+
+offline = Path("build-codex/offline")
+key = import_session(Path("build-codex/export"), offline)
+with open_store(offline) as store:
+    print("Session", key, "status at export", store.session_status(key))
+    print("Attempts", sum(1 for _ in store.observations(key)))
+PY
+```
+
+Import accepts only the three named regular files. Both directions allow
+up to 2,000,000 records per JSONL file within the size limits above.
+CoMon checks versions, file sizes, counts, checksums, session identity,
+units, sequences, retries and events while building a private temporary
+database. It publishes the offline copy only after all checks pass.
+
+Open only the resulting application-owned directory with `open_store`.
+Never point it at a database received from someone else. The offline copy
+is read-only through CoMon. A status of `recording` means the export was
+taken during recording. Opening the copy starts no probes. The configuration
+hash remains available, but `store.configuration(key)` raises `KeyError`
+because the original settings were omitted.
+
 ## Development
 
 ```sh

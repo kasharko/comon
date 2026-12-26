@@ -78,16 +78,19 @@ class RecordingStore:
         settings = json.dumps(config, allow_nan=False)
         self._before_write(len(settings))
         with self._db:
-            self._db.execute(
-                """INSERT INTO sessions
-                (session_id,device_id,config_hash,synthetic,os_version,preset_version,schema_version,app_version,status)
-                VALUES (:session_id,:device_id,:config_hash,:synthetic,:os_version,:preset_version,:schema_version,:app_version,'recording')""",
-                _session_row(metadata),
-            )
+            self._insert_session(metadata)
             self._db.execute(
                 "INSERT INTO configuration_snapshots VALUES (?,?)",
                 (str(metadata.session_id), settings),
             )
+
+    def _insert_session(self, metadata: SessionMetadata) -> None:
+        self._db.execute(
+            """INSERT INTO sessions
+                (session_id,device_id,config_hash,synthetic,os_version,preset_version,schema_version,app_version,status)
+                VALUES (:session_id,:device_id,:config_hash,:synthetic,:os_version,:preset_version,:schema_version,:app_version,'recording')""",
+            _session_row(metadata),
+        )
 
     def configuration(self, session_id: UUID) -> dict[str, object]:
         row = self._db.execute(

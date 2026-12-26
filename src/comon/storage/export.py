@@ -17,6 +17,8 @@ from . import RecordingStore, _session_metadata
 from ._database import _check_private, _initialize, check_space
 
 MAX_EXPORT_BYTES = 1024**3
+MAX_RECORDS = 2_000_000
+EXCLUSIONS = ["configuration", "markers", "capabilities", "uncommitted_work"]
 
 
 def _json(data: object) -> bytes:
@@ -80,7 +82,7 @@ class _Output:
             path.chmod(0o600)
             for record in records:
                 self.total += len(record)
-                if self.total > MAX_EXPORT_BYTES:
+                if self.total > MAX_EXPORT_BYTES or count >= MAX_RECORDS:
                     raise ValueError("Session export exceeds size limit")
                 if self.total > self.checked_until:
                     stream.flush()
@@ -124,7 +126,7 @@ def _export(db: sqlite3.Connection, source: Path, key: str, output: _Output) -> 
         "status": row["status"],
         "sequence_cutoff": cutoff,
         "units": units,
-        "exclusions": ["configuration", "markers", "capabilities", "uncommitted_work"],
+        "exclusions": EXCLUSIONS,
         "files": files,
     }
     output.write("manifest.json", iter([_json(manifest)]))
