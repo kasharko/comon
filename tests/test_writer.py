@@ -30,6 +30,10 @@ class WriterTests(unittest.IsolatedAsyncioTestCase):
     def check_saved(self, expected):
         self.assertEqual(self.load(), expected)
 
+    def check_status(self, expected: str) -> None:
+        with open_store(self.directory) as store:
+            self.assertEqual(store.session_status(self.session.session_id), expected)
+
     def load(self):
         with open_store(self.directory) as store:
             return list(store.observations(self.session.session_id))
@@ -56,6 +60,7 @@ class WriterTests(unittest.IsolatedAsyncioTestCase):
             async with writer:
                 await asyncio.gather(*(submit(r) for r in records))
         self.addCleanup(self.check_saved, records)
+        self.addCleanup(self.check_status, "completed")
         self.assertEqual(len({t for t, _ in calls}), 1)
         self.assertNotEqual(calls[0][0], loop_thread)
         self.assertEqual([size for _, size in calls], [4, 4, 3])
@@ -120,6 +125,7 @@ class WriterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(writer.stats.committed, 0)
         self.assertEqual(writer.stats.pending, 0)
         self.addCleanup(self.check_saved, [])
+        self.addCleanup(self.check_status, "interrupted")
 
     async def test_startup_error_reaches_caller(self) -> None:
         with self.assertRaises(ValueError):
@@ -237,3 +243,4 @@ class WriterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(writer.stats.failed, 1)
         self.assertEqual(writer.stats.committed, 0)
         self.addCleanup(self.check_saved, [])
+        self.addCleanup(self.check_status, "interrupted")

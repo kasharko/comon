@@ -49,7 +49,7 @@ class StorageTests(unittest.TestCase):
             )
             self.assertEqual(store.configuration(self.session.session_id), {})
         with closing(sqlite3.connect(self.path)) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (2,))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(
                 db.execute(
@@ -157,7 +157,7 @@ class StorageTests(unittest.TestCase):
             )
 
     def test_failed_migration_can_be_retried(self) -> None:
-        with patch("comon.storage.files") as resources:
+        with patch("comon.storage._database.files") as resources:
             resources.return_value.joinpath.return_value.read_text.return_value = (
                 "BEGIN IMMEDIATE; CREATE TABLE sessions (id INTEGER); INVALID SQL;"
             )

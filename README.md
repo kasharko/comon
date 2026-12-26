@@ -79,7 +79,7 @@ with open_store(directory) as store:
     store.save(sample)
 with open_store(directory) as store:
     assert list(store.observations(sample.session.session_id)) == [sample]
-    print(sample.session.session_id, sample.values)
+    print(sample.session.session_id, store.session_status(sample.session.session_id), sample.values)
 PY
 ```
 
@@ -147,8 +147,33 @@ an abrupt shutdown reliably.
 
 Exiting the context drains accepted work. A write failure rolls back the
 batch, stops submissions and counts all unsaved work as `failed`. The context
-raises the error on exit. A single process permits one background writer
-per recording directory.
+raises the error on exit.
+
+## Recovery and database upgrades
+
+The first open store owns writes until it closes. Other CoMon processes
+can read the same recording while it runs. Leave `writer.lock` in place.
+The operating system releases its lock when the process exits.
+
+Use `store.session_status(session_id)` to check a recording. A new session
+starts as `recording`. A clean storage shutdown marks it `completed`, even
+if individual network attempts failed. A storage error marks it
+`interrupted`. After a crash the next writable open marks unfinished
+sessions `interrupted` and keeps committed measurements. Start a new
+session to continue measuring.
+
+Close older CoMon versions before upgrading. The first open of a version 1
+database creates and checks a private `recordings-v1-*.sqlite3` backup in
+the same directory before upgrading to version 2. Earlier recordings have
+status `unknown` because version 1 did not track completion. Keep backups
+private. They contain all sessions and settings.
+
+CoMon checks free space before creating a session, backing up or writing
+a batch. It reserves the larger of 512 MiB and 5% of the volume, allowing
+64 KiB per incoming observation. This is an estimate. SQLite journals and
+other applications also use space. On insufficient space the writer stops
+and reports an error. Free space before starting another recording.
+CoMon never deletes old sessions to make room.
 
 ## Development
 

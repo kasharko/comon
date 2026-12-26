@@ -2,12 +2,10 @@
 
 import asyncio
 from collections import deque
-from collections.abc import Iterator
-from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Condition, Event, Lock, Thread
+from threading import Condition, Event, Thread
 from time import monotonic
 from types import TracebackType
 from typing import Self
@@ -16,23 +14,6 @@ from ..observations import Observation, SessionMetadata
 from . import open_store
 
 _BATCH_WAIT_SECONDS = 0.25
-_owners_lock = Lock()
-_active_directories: set[Path] = set()
-
-
-@contextmanager
-def _claim_directory(directory: Path) -> Iterator[None]:
-    """Allow one background writer per database in this process."""
-    key = directory.resolve()
-    with _owners_lock:
-        if key in _active_directories:
-            raise RuntimeError("Database already has a background writer")
-        _active_directories.add(key)
-    try:
-        yield
-    finally:
-        with _owners_lock:
-            _active_directories.remove(key)
 
 
 @dataclass(frozen=True)
@@ -143,10 +124,7 @@ class RecordingWriter:
 
     def _run(self) -> None:
         try:
-            with (
-                _claim_directory(self._directory),
-                open_store(self._directory) as store,
-            ):
+            with open_store(self._directory) as store:
                 store.create_session(self._metadata, self._config)
                 self._ready.set()
                 while batch := self._next_batch():

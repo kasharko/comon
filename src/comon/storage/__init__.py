@@ -1,67 +1,38 @@
 """One synchronous connection to a private, application-owned database."""
 
 import json
-import os
 import sqlite3
 from collections.abc import Iterator, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import asdict, fields
-from importlib.resources import files
 from itertools import groupby
 from pathlib import Path
 from uuid import UUID
 
-from ..interchange import decode_observation, encode_observation
+from ..interchange import MAX_RECORD_BYTES, decode_observation, encode_observation
 from ..observations import Connection, Observation, SessionMetadata, configuration_hash
 from ..timing import Timing
-
-_APPLICATION_ID = 0x434F4D4E  # COMN
-
-
-def _check_private(path: Path) -> None:
-    if path.is_symlink():
-        raise ValueError("Recording paths must not be symbolic links")
-    if os.name == "posix":
-        info = path.stat()
-        if info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise PermissionError("Use an owner-only recording directory and file")
-
-
-def _initialize(db: sqlite3.Connection) -> None:
-    db.execute("PRAGMA foreign_keys = ON")
-    db.execute("PRAGMA trusted_schema = OFF")
-    app_id = db.execute("PRAGMA application_id").fetchone()[0]
-    version = db.execute("PRAGMA user_version").fetchone()[0]
-    if app_id == _APPLICATION_ID and version == 1:
-        return
-    if (
-        app_id
-        or version
-        or db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
-    ):
-        raise ValueError("Expected a CoMon recording database with schema 1")
-    migration = files(__package__).joinpath("001_initial.sql")
-    db.executescript(migration.read_text(encoding="utf-8"))
+from ._database import check_space, connection
 
 
 @contextmanager
 def open_store(directory: Path) -> Iterator["RecordingStore"]:
-    """Open trusted local state on its owning thread, outside the event loop."""
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _check_private(directory)
-    path = directory / "recordings.sqlite3"
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        if not path.is_file():
-            raise ValueError("Expected a regular database file")
-    else:
-        os.close(fd)
-    _check_private(path)
-    with closing(sqlite3.connect(path, timeout=1)) as db:
-        _initialize(db)
-        db.row_factory = sqlite3.Row
-        yield RecordingStore(db)
+    """The first open store owns writes. Concurrent stores can inspect recordings."""
+    with connection(directory) as (db, owner):
+        store = RecordingStore(db, directory, owner)
+        if not owner:
+            yield store
+            return
+        store._finish("interrupted")
+        try:
+            yield store
+        except BaseException:
+            # If SQLite itself is unavailable, the next owner retries recovery.
+            with suppress(sqlite3.Error):
+                store._finish("interrupted")
+            raise
+        else:
+            store._finish("completed")
 
 
 def _session_row(metadata: SessionMetadata) -> dict[str, object]:
@@ -75,24 +46,47 @@ def _session_row(metadata: SessionMetadata) -> dict[str, object]:
 class RecordingStore:
     """Save each attempt and its metrics as a single transaction."""
 
-    def __init__(self, db: sqlite3.Connection) -> None:
+    def __init__(self, db: sqlite3.Connection, directory: Path, owner: bool) -> None:
         self._db = db
+        self._directory = directory
+        self._owner = owner
+
+    def _before_write(self, required: int) -> None:
+        if not self._owner:
+            raise RuntimeError("Database already has a writer")
+        check_space(self._directory, required)
+
+    def _finish(self, status: str) -> None:
+        with self._db:
+            self._db.execute(
+                "UPDATE sessions SET status=? WHERE status='recording'", (status,)
+            )
+
+    def session_status(self, session_id: UUID) -> str:
+        row = self._db.execute(
+            "SELECT status FROM sessions WHERE session_id=?", (str(session_id),)
+        ).fetchone()
+        if row is None:
+            raise KeyError(session_id)
+        return str(row[0])
 
     def create_session(
         self, metadata: SessionMetadata, config: dict[str, object]
     ) -> None:
         if configuration_hash(config) != metadata.config_hash:
             raise ValueError("Configuration differs from session settings")
+        settings = json.dumps(config, allow_nan=False)
+        self._before_write(len(settings))
         with self._db:
             self._db.execute(
                 """INSERT INTO sessions
-                (session_id,device_id,config_hash,synthetic,os_version,preset_version,schema_version,app_version)
-                VALUES (:session_id,:device_id,:config_hash,:synthetic,:os_version,:preset_version,:schema_version,:app_version)""",
+                (session_id,device_id,config_hash,synthetic,os_version,preset_version,schema_version,app_version,status)
+                VALUES (:session_id,:device_id,:config_hash,:synthetic,:os_version,:preset_version,:schema_version,:app_version,'recording')""",
                 _session_row(metadata),
             )
             self._db.execute(
                 "INSERT INTO configuration_snapshots VALUES (?,?)",
-                (str(metadata.session_id), json.dumps(config, allow_nan=False)),
+                (str(metadata.session_id), settings),
             )
 
     def configuration(self, session_id: UUID) -> dict[str, object]:
@@ -110,7 +104,10 @@ class RecordingStore:
         session = self._db.execute(
             "SELECT * FROM sessions WHERE session_id=?", (key,)
         ).fetchone()
-        if session is None or dict(session) != _session_row(observation.session):
+        if session is None or dict(session) != {
+            **_session_row(observation.session),
+            "status": "recording",
+        }:
             raise ValueError("Unknown or inconsistent session")
         if self._db.execute(
             "SELECT 1 FROM attempts WHERE session_id=? AND sequence>=? LIMIT 1",
@@ -130,6 +127,7 @@ class RecordingStore:
         """Commit a batch together or roll back all its attempts on failure."""
         if not observations:
             return
+        self._before_write(len(observations) * MAX_RECORD_BYTES)
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
             for observation in observations:
