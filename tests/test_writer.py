@@ -14,9 +14,8 @@ from comon.storage.writer import RecordingWriter
 
 
 async def wait_for_event(event: threading.Event) -> None:
-    async with asyncio.timeout(3):
-        while not event.is_set():
-            await asyncio.sleep(0.005)
+    if not await asyncio.to_thread(event.wait, 3):
+        raise TimeoutError("Writer did not signal the event")
 
 
 class WriterTests(unittest.IsolatedAsyncioTestCase):
@@ -182,6 +181,37 @@ class WriterTests(unittest.IsolatedAsyncioTestCase):
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await task
+        self.assertEqual(writer.stats.committed, 1)
+        self.addCleanup(self.check_saved, [self.sample])
+
+    async def test_cancel_during_shutdown_waits_for_final_commit(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        save = RecordingStore.save_batch
+        writer = RecordingWriter(self.directory, self.session, {})
+
+        def delayed(store, batch):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("Final commit was never released")
+            save(store, batch)
+
+        async def record():
+            async with writer:
+                writer.submit(self.sample)
+
+        with patch.object(RecordingStore, "save_batch", delayed):
+            task = asyncio.create_task(record())
+            try:
+                await wait_for_event(started)
+                task.cancel()
+                await asyncio.sleep(0)
+                finished_early = task.done()
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertFalse(finished_early)
         self.assertEqual(writer.stats.committed, 1)
         self.addCleanup(self.check_saved, [self.sample])
 

@@ -98,8 +98,7 @@ class RecordingWriter:
     async def __aenter__(self) -> Self:
         self._thread.start()
         try:
-            while not self._ready.is_set():
-                await asyncio.sleep(0.005)
+            await asyncio.to_thread(self._ready.wait)
         except asyncio.CancelledError:
             await self._stop()
             raise
@@ -122,9 +121,13 @@ class RecordingWriter:
         with self._condition:
             self._stopping = True
             self._condition.notify()
-        while self._thread.is_alive():
-            await asyncio.sleep(0.005)
-        self._thread.join()
+        # Cancellation must not release the caller while SQLite is still closing.
+        joined = asyncio.create_task(asyncio.to_thread(self._thread.join))
+        try:
+            await asyncio.shield(joined)
+        except asyncio.CancelledError:
+            await joined
+            raise
 
     def _next_batch(self) -> list[Observation]:
         with self._condition:
