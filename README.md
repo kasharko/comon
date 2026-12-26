@@ -175,6 +175,45 @@ other applications also use space. On insufficient space the writer stops
 and reports an error. Free space before starting another recording.
 CoMon never deletes old sessions to make room.
 
+## Export one private recording
+
+Use a local filesystem for recordings. SQLite write-ahead logging lets the
+writer commit while an export reads a consistent snapshot. Leave the
+`-wal` and `-shm` files alone. A long export can temporarily grow the log.
+
+Use a session UUID printed by the single-measurement example above.
+Choose a new directory under an existing private parent. Run the synchronous
+export outside the asyncio event loop.
+
+```sh
+uv run --locked python - <<'PY'
+from pathlib import Path
+from uuid import UUID
+from comon.storage.export import export_session
+
+session_id = UUID("REPLACE-WITH-SESSION-UUID")
+export_session(Path("build-codex/example"), session_id, Path("build-codex/export"))
+PY
+uv run --locked python -m json.tool build-codex/export/manifest.json
+```
+
+- `manifest.json` records format version 1.0, session metadata, status,
+  the last committed sequence (0 for an empty session), units, exclusions
+  and the record count, byte count and SHA-256 digest of each data file.
+- `observations.jsonl` contains one observation per line in sequence order.
+- `events.jsonl` contains recorded events in ID order and can be empty.
+
+All three files reflect the same snapshot. Later commits stay in SQLite.
+The export omits raw settings, markers, capabilities and uncommitted work.
+It retains the configuration hash, identifiers, connection details and event
+data. **Keep the directory private.** Checksums detect corruption and
+cannot prove who created the recording.
+
+Each UTF-8 record is limited to 64 KiB before the line feed. The complete
+export is capped at 1 GiB. CoMon checks the destination's free space and
+publishes the directory in one rename without replacing an existing path.
+A process crash can leave a private `.comon-*` staging directory.
+
 ## Development
 
 ```sh

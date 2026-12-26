@@ -178,7 +178,9 @@ class RecordingStore:
         """Stream a single session in sequence order while the store is open."""
         return self._read(str(session_id))
 
-    def _read(self, key: str, sequence: int | None = None) -> Iterator[Observation]:
+    def _read(
+        self, key: str, sequence: int | None = None, *, cutoff: int | None = None
+    ) -> Iterator[Observation]:
         query = """SELECT s.*, a.*, m.metric_id, m.unit, m.value
             FROM attempts a JOIN sessions s USING(session_id)
             LEFT JOIN metric_values m USING(session_id,sequence)
@@ -187,17 +189,25 @@ class RecordingStore:
         if sequence is not None:
             query += " AND a.sequence=?"
             args += (sequence,)
+        if cutoff is not None:
+            query += " AND a.sequence<=?"
+            args += (cutoff,)
         query += " ORDER BY a.sequence,m.position"
         with closing(self._db.execute(query, args)) as cursor:
             for _, group in groupby(cursor, lambda r: r["sequence"]):
                 yield _restore(list(group))
 
 
+def _session_metadata(row: sqlite3.Row) -> dict[str, object]:
+    session = {f.name: row[f.name] for f in fields(SessionMetadata)}
+    session["synthetic"] = bool(session["synthetic"])
+    return session
+
+
 def _restore(rows: list[sqlite3.Row]) -> Observation:
     """Reassemble the nested record and apply the same checks as JSON input."""
     row = rows[0]
-    session = {f.name: row[f.name] for f in fields(SessionMetadata)}
-    session["synthetic"] = bool(session["synthetic"])
+    session = _session_metadata(row)
     timing = {f.name: row[f.name] for f in fields(Timing)}
     timing["flags"] = json.loads(timing["flags"])
     timing["scheduled_utc"] = timing["scheduled_utc"].replace(".000000Z", "Z")

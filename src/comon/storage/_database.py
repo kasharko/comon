@@ -118,5 +118,8 @@ def connection(directory: Path) -> Iterator[tuple[sqlite3.Connection, bool]]:
             if not owner:
                 db.execute("PRAGMA query_only = ON")
             _initialize(db, directory, owner)
+            # A snapshot held by an exporter must not block the next commit.
+            if owner and db.execute("PRAGMA journal_mode = WAL").fetchone()[0] != "wal":
+                raise RuntimeError("Recording requires SQLite write-ahead logging")
             db.row_factory = sqlite3.Row
             yield db, owner
