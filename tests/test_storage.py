@@ -1,0 +1,209 @@
+import os
+import sqlite3
+import unittest
+from contextlib import closing
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from uuid import UUID
+
+from comon.interchange import decode_observation
+from comon.observations import Arm, Connection, Outcome, Session, Stage
+from comon.probes import REGISTRY
+from comon.storage import open_store
+from comon.timing import FakeClock, Timing
+
+
+class StorageTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name) / "private"
+        self.path = self.directory / "recordings.sqlite3"
+        fixture = Path(__file__).parent / "fixtures" / "observation-v1.json"
+        self.first = decode_observation(fixture.read_text(encoding="utf-8"))
+        self.session = self.first.session
+        self.retry = replace(
+            self.first,
+            sequence=2,
+            attempt=2,
+            retry_of_sequence=1,
+            outcome=Outcome.SUCCESS,
+            last_stage=Stage.COMPLETE,
+            metrics=(
+                replace(self.first.metrics[0], value=2.5),
+                replace(self.first.metrics[1], value=15),
+            ),
+        )
+
+    def test_reopen_preserves_failure_retry_and_settings(self) -> None:
+        with open_store(self.directory) as store:
+            store.create_session(self.session, {})
+            store.save(self.first)
+            store.save(self.retry)
+        with open_store(self.directory) as store:
+            self.assertEqual(
+                list(store.observations(self.session.session_id)),
+                [self.first, self.retry],
+            )
+            self.assertEqual(store.configuration(self.session.session_id), {})
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1,))
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(
+                db.execute(
+                    "SELECT value FROM metric_values ORDER BY sequence,position"
+                ).fetchall(),
+                [(0,), (None,), (2.5,), (15,)],
+            )
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM targets").fetchone(), (1,)
+            )
+        if os.name == "posix":
+            self.assertEqual(self.directory.stat().st_mode & 0o077, 0)
+            self.assertEqual(self.path.stat().st_mode & 0o077, 0)
+
+    def test_reject_inconsistent_records(self) -> None:
+        with open_store(self.directory) as store:
+            with self.assertRaises(ValueError):
+                store.create_session(self.session, {"changed": True})
+            with self.assertRaises(ValueError):
+                store.save(self.first)
+            store.create_session(self.session, {})
+            with self.assertRaises(ValueError):
+                store.save(self.retry)
+            wrong = replace(self.first.metrics[0], unit="s")
+            with self.assertRaises(ValueError):
+                store.save(replace(self.first, metrics=(wrong, self.first.metrics[1])))
+            store.save(self.first)
+            for invalid in (
+                self.first,
+                replace(self.retry, session=replace(self.session, synthetic=False)),
+                replace(
+                    self.retry,
+                    connection=replace(self.retry.connection, target_id="other"),
+                ),
+            ):
+                with self.assertRaises(ValueError):
+                    store.save(invalid)
+            self.assertEqual(
+                list(store.observations(self.session.session_id)), [self.first]
+            )
+
+    def test_partial_write_rolls_back(self) -> None:
+        with open_store(self.directory) as store:
+            store.create_session(self.session, {})
+            with closing(sqlite3.connect(self.path)) as db:
+                db.execute("""CREATE TRIGGER interrupt BEFORE INSERT ON metric_values
+                    WHEN NEW.position = 1 BEGIN SELECT RAISE(ABORT,'write failure'); END""")
+            with self.assertRaises(sqlite3.IntegrityError):
+                store.save(self.first)
+            with closing(sqlite3.connect(self.path)) as db:
+                for table in ("attempts", "targets", "metric_values"):
+                    self.assertEqual(
+                        db.execute(f"SELECT count(*) FROM {table}").fetchone(), (0,)
+                    )
+
+    def test_refuse_newer_database(self) -> None:
+        with open_store(self.directory):
+            pass
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("PRAGMA user_version = 99")
+        with self.assertRaises(ValueError), open_store(self.directory):
+            self.fail("Opened incompatible database")
+
+    def test_leave_unrelated_database_alone(self) -> None:
+        self.directory.mkdir(mode=0o700)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("CREATE TABLE unrelated (id INTEGER)")
+        self.path.chmod(0o600)
+        original = self.path.read_bytes()
+        with self.assertRaises(ValueError), open_store(self.directory):
+            self.fail("Opened unrelated database")
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_sessions_keep_independent_settings_and_targets(self) -> None:
+        config = {"label": "it's a fixture", "interval": 5}
+        with patch(
+            "comon.observations.uuid4",
+            return_value=UUID("00000000-0000-4000-8000-000000000003"),
+        ):
+            session = Session(self.session.device_id, config, synthetic=True)
+        skipped = session.observe(
+            REGISTRY["demo"],
+            Outcome.SKIPPED,
+            Stage.NONE,
+            {},
+            timing=Timing.capture(FakeClock().read()),
+            connection=Connection("fixture", Arm.CONTROL),
+        )
+        with open_store(self.directory) as store:
+            store.create_session(session.metadata, config)
+            config.clear()
+            store.create_session(self.session, {})
+            store.save(self.first)
+            store.save(skipped)
+        with open_store(self.directory) as store:
+            self.assertEqual(
+                store.configuration(session.metadata.session_id),
+                {"label": "it's a fixture", "interval": 5},
+            )
+            self.assertEqual(
+                list(store.observations(session.metadata.session_id)), [skipped]
+            )
+            self.assertEqual(
+                list(store.observations(self.session.session_id)), [self.first]
+            )
+
+    def test_failed_migration_can_be_retried(self) -> None:
+        with patch("comon.storage.files") as resources:
+            resources.return_value.joinpath.return_value.read_text.return_value = (
+                "BEGIN IMMEDIATE; CREATE TABLE sessions (id INTEGER); INVALID SQL;"
+            )
+            with (
+                self.assertRaises(sqlite3.OperationalError),
+                open_store(self.directory),
+            ):
+                self.fail("Opened half-created database")
+        with open_store(self.directory) as store:
+            store.create_session(self.session, {})
+            store.save(self.first)
+
+    @unittest.skipUnless(os.name == "posix", "Unix permission bits")
+    def test_refuse_exposed_recording_file(self) -> None:
+        with open_store(self.directory):
+            pass
+        self.path.chmod(0o644)
+        with self.assertRaises(PermissionError), open_store(self.directory):
+            self.fail("Opened a world-readable database")
+
+    def test_query_attempts_and_indexes_directly(self) -> None:
+        with open_store(self.directory) as store:
+            store.create_session(self.session, {})
+            store.save(self.first)
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute("""
+                SELECT synthetic, target_id, selected_ip, family, duration_ms, outcome
+                FROM attempts JOIN sessions USING (session_id)
+            """).fetchone()
+            self.assertEqual(row, (1, "fixture", "2001:db8::1", 6, 15, "tls_error"))
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            for index, key in (
+                ("session_time", "session_id"),
+                ("target_time", "target_id"),
+            ):
+                columns = db.execute(
+                    "SELECT name FROM pragma_index_info(?) ORDER BY seqno", (index,)
+                )
+                self.assertEqual(list(columns), [(key,), ("scheduled_utc",)])
+
+    def test_session_registration_and_duplicate_are_atomic(self) -> None:
+        with open_store(self.directory) as store:
+            store.create_session(self.session, {})
+            with self.assertRaises(sqlite3.IntegrityError):
+                store.create_session(self.session, {})
+            store.save(self.first)
+            self.assertEqual(
+                list(store.observations(self.session.session_id)), [self.first]
+            )

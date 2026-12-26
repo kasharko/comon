@@ -178,6 +178,26 @@ class Observation:
         elif self.outcome != Outcome.UNSUPPORTED and not self.timing.start_utc:
             raise ValueError("Attempt requires a start")
 
+    def validate_retry(self, retry_of: "Observation") -> None:
+        if (
+            not self.attempted
+            or not 1 <= retry_of.sequence < self.sequence
+            or self.retry_of_sequence != retry_of.sequence
+            or self.attempt != retry_of.attempt + 1
+            or retry_of.session != self.session
+            or retry_of.probe_version != self.probe_version
+            or retry_of.probe_id != self.probe_id
+            or retry_of.connection.target_id != self.connection.target_id
+            or retry_of.connection.arm != self.connection.arm
+            or retry_of.connection.family != self.connection.family
+            or not retry_of.attempted
+            or retry_of.outcome
+            in (Outcome.SUCCESS, Outcome.CANCELLED, Outcome.UNSUPPORTED)
+        ):
+            raise ValueError(
+                "Retry must follow a failed attempt in the same experiment"
+            )
+
     @property
     def attempted(self) -> bool:
         return self.timing.start_utc is not None
@@ -214,6 +234,10 @@ class Session:
         )
         self._sequence = 0
 
+    @property
+    def metadata(self) -> SessionMetadata:
+        return self._metadata
+
     def observe(
         self,
         spec: ProbeSpec,
@@ -228,22 +252,6 @@ class Session:
         """Capture exactly one value per declared metric, in registry order."""
         if not isinstance(outcome, Outcome) or not isinstance(last_stage, Stage):
             raise TypeError("Expected an Outcome and a Stage")
-        if retry_of is not None and (
-            not timing.start_utc
-            or not 1 <= retry_of.sequence <= self._sequence
-            or retry_of.session != self._metadata
-            or retry_of.probe_version != spec.version
-            or retry_of.probe_id != spec.id
-            or retry_of.connection.target_id != connection.target_id
-            or retry_of.connection.arm != connection.arm
-            or retry_of.connection.family != connection.family
-            or not retry_of.attempted
-            or retry_of.outcome
-            in (Outcome.SUCCESS, Outcome.CANCELLED, Outcome.UNSUPPORTED)
-        ):
-            raise ValueError(
-                "Retry must follow a failed attempt in the same experiment"
-            )
         ids = {metric.id for metric in spec.metrics}
         if len(ids) != len(spec.metrics) or not ids.issuperset(values):
             raise ValueError("Duplicate or unknown metric ID")
@@ -270,5 +278,7 @@ class Session:
             attempt=retry_of.attempt + 1 if retry_of else 1,
             retry_of_sequence=retry_of.sequence if retry_of else None,
         )
+        if retry_of is not None:
+            observation.validate_retry(retry_of)
         self._sequence += 1
         return observation

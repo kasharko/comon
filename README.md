@@ -53,6 +53,47 @@ observation. Schema `1.0` uses UTC timestamps ending in `Z`, explicit
 `null` for missing values and a 64 KiB limit per UTF-8 record. Unknown
 versions are rejected. See the [synthetic example](tests/fixtures/observation-v1.json).
 
+## Save and inspect a synthetic measurement
+
+The storage API uses a private application directory. Linux requires
+owner-only access (0700 for the directory and 0600 for the database).
+On Windows choose a directory with private inherited permissions.
+Run these synchronous calls outside the asyncio event loop.
+
+From the checkout, save one attempt and verify it after closing and reopening
+SQLite. Each run adds a separate synthetic session.
+
+```sh
+uv run --locked python - <<'PY'
+import asyncio
+from pathlib import Path
+
+from comon.probes import FakeClock, SyntheticProbe
+from comon.service import run_demo
+from comon.storage import open_store
+
+directory = Path("build-codex/example")
+sample = asyncio.run(run_demo(SyntheticProbe(FakeClock())))
+with open_store(directory) as store:
+    store.create_session(sample.session, {"probe": "demo"})
+    store.save(sample)
+with open_store(directory) as store:
+    assert list(store.observations(sample.session.session_id)) == [sample]
+    print(sample.session.session_id, sample.values)
+PY
+```
+
+Each save commits the attempt and all its metric values together. An
+interruption before commit can lose that attempt. Inspect the database
+with the SQLite shell to see the two rows per session (10 and 30 ms).
+
+```sh
+sqlite3 -readonly -header -column build-codex/example/recordings.sqlite3 \
+  'SELECT a.session_id, a.sequence, a.outcome, m.metric_id, m.value, m.unit
+   FROM attempts a JOIN metric_values m USING (session_id, sequence)
+   ORDER BY a.session_id, a.sequence, m.position;'
+```
+
 ## Development
 
 ```sh

@@ -16,7 +16,7 @@ dependencies = [
 comon = "comon.cli:main"
 
 [tool.setuptools.package-data]
-comon = ["en.json"]
+comon = ["en.json", "storage/*.sql"]
 
 [dependency-groups]
 dev = ["mypy==1.16.1", "pytest==8.4.1", "ruff==0.12.2"]
