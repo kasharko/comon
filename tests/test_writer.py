@@ -1,0 +1,209 @@
+import asyncio
+import sqlite3
+import threading
+import unittest
+from contextlib import closing
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from comon.interchange import decode_observation
+from comon.storage import RecordingStore, open_store
+from comon.storage.writer import RecordingWriter
+
+
+async def wait_for_event(event: threading.Event) -> None:
+    async with asyncio.timeout(3):
+        while not event.is_set():
+            await asyncio.sleep(0.005)
+
+
+class WriterTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name) / "private"
+        fixture = Path(__file__).parent / "fixtures" / "observation-v1.json"
+        self.sample = decode_observation(fixture.read_text(encoding="utf-8"))
+        self.session = self.sample.session
+
+    def check_saved(self, expected):
+        self.assertEqual(self.load(), expected)
+
+    def load(self):
+        with open_store(self.directory) as store:
+            return list(store.observations(self.session.session_id))
+
+    async def test_concurrent_producers_drain_in_order_on_one_thread(self) -> None:
+        loop_thread = threading.get_ident()
+        calls = []
+        save = RecordingStore.save_batch
+
+        def track(store, batch):
+            calls.append((threading.get_ident(), len(batch)))
+            save(store, batch)
+
+        records = [replace(self.sample, sequence=i) for i in range(1, 12)]
+        writer = RecordingWriter(self.directory, self.session, {}, batch_size=4)
+
+        async def submit(record):
+            self.assertTrue(writer.submit(record))
+
+        with (
+            patch.object(RecordingStore, "save_batch", track),
+            patch("comon.storage.writer.monotonic", return_value=0),
+        ):
+            async with writer:
+                await asyncio.gather(*(submit(r) for r in records))
+        self.addCleanup(self.check_saved, records)
+        self.assertEqual(len({t for t, _ in calls}), 1)
+        self.assertNotEqual(calls[0][0], loop_thread)
+        self.assertEqual([size for _, size in calls], [4, 4, 3])
+        self.assertEqual(writer.stats.committed, 11)
+        self.assertEqual(writer.stats.pending, 0)
+        with self.assertRaises(RuntimeError):
+            writer.submit(self.sample)
+
+    async def test_slow_sqlite_does_not_block_loop_and_capacity_is_bounded(
+        self,
+    ) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        save = RecordingStore.save_batch
+
+        def blocked(store, batch):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("Event loop failed to release writer")
+            save(store, batch)
+
+        with patch.object(RecordingStore, "save_batch", blocked):
+            async with RecordingWriter(
+                self.directory, self.session, {}, capacity=2, batch_size=1
+            ) as writer:
+                try:
+                    self.assertTrue(writer.submit(self.sample))
+                    await wait_for_event(started)
+                    self.assertTrue(writer.submit(replace(self.sample, sequence=2)))
+                    self.assertFalse(writer.submit(replace(self.sample, sequence=3)))
+                    self.assertEqual(writer.stats.pending, 2)
+                    self.assertEqual(writer.stats.dropped, 1)
+                finally:
+                    release.set()
+        self.assertEqual(writer.stats.committed, 2)
+
+    async def test_partial_batch_commits_while_open(self) -> None:
+        done = threading.Event()
+        save = RecordingStore.save_batch
+
+        def notify(store, batch):
+            save(store, batch)
+            done.set()
+
+        with (
+            patch.object(RecordingStore, "save_batch", notify),
+            patch("comon.storage.writer.monotonic", side_effect=[0, 0.25]),
+        ):
+            async with RecordingWriter(self.directory, self.session, {}) as writer:
+                writer.submit(self.sample)
+                await wait_for_event(done)
+                self.addCleanup(self.check_saved, [self.sample])
+
+    async def test_failed_batch_rolls_back_and_reports_all_unsaved_work(self) -> None:
+        writer = RecordingWriter(self.directory, self.session, {}, batch_size=3)
+        with self.assertRaisesRegex(ValueError, "increasing"):
+            async with writer:
+                writer.submit(self.sample)
+                writer.submit(self.sample)
+                writer.submit(replace(self.sample, sequence=3))
+        self.assertEqual(writer.stats.failed, 3)
+        self.assertEqual(writer.stats.committed, 0)
+        self.assertEqual(writer.stats.pending, 0)
+        self.addCleanup(self.check_saved, [])
+
+    async def test_startup_error_reaches_caller(self) -> None:
+        with self.assertRaises(ValueError):
+            async with RecordingWriter(self.directory, self.session, {"wrong": True}):
+                self.fail("Writer accepted mismatched settings")
+
+    async def test_reject_invalid_limits(self) -> None:
+        for value in (0, -1, True, 1.5):
+            with self.assertRaises(ValueError):
+                RecordingWriter(self.directory, self.session, {}, capacity=value)
+
+    async def test_cancel_during_startup(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        create = RecordingStore.create_session
+
+        def delayed(store, metadata, config):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("Startup barrier timed out")
+            create(store, metadata, config)
+
+        writer = RecordingWriter(self.directory, self.session, {})
+        with patch.object(RecordingStore, "create_session", delayed):
+            task = asyncio.create_task(writer.__aenter__())
+            try:
+                await wait_for_event(started)
+                task.cancel()
+                await asyncio.sleep(0)
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 3)
+        with self.assertRaises(RuntimeError):
+            writer.submit(self.sample)
+
+    async def test_only_one_background_writer_owns_database(self) -> None:
+        other = replace(self.session, session_id=self.session.device_id)
+        async with RecordingWriter(self.directory, self.session, {}):
+            with self.assertRaisesRegex(RuntimeError, "already"):
+                async with RecordingWriter(self.directory, other, {}):
+                    self.fail("Opened two writers")
+        async with RecordingWriter(self.directory, other, {}) as writer:
+            with self.assertRaises(ValueError):
+                writer.submit(self.sample)
+
+    async def test_cancel_producer_drains_accepted_samples(self) -> None:
+        writer = RecordingWriter(self.directory, self.session, {})
+        queued = asyncio.Event()
+
+        async def record():
+            async with writer:
+                writer.submit(self.sample)
+                queued.set()
+                await asyncio.Event().wait()
+
+        task = asyncio.create_task(record())
+        await asyncio.wait_for(queued.wait(), 3)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(writer.stats.committed, 1)
+        self.addCleanup(self.check_saved, [self.sample])
+
+    async def test_database_lock_reports_unsaved_batch(self) -> None:
+        writer = RecordingWriter(self.directory, self.session, {}, batch_size=1)
+        save = RecordingStore.save_batch
+
+        def contend(store, batch):
+            # Keep both connections on the worker thread and fail immediately.
+            with closing(
+                sqlite3.connect(self.directory / "recordings.sqlite3")
+            ) as other:
+                other.execute("BEGIN IMMEDIATE")
+                store._db.execute("PRAGMA busy_timeout=0")
+                save(store, batch)
+
+        with (
+            patch.object(RecordingStore, "save_batch", contend),
+            self.assertRaisesRegex(sqlite3.OperationalError, "locked"),
+        ):
+            async with writer:
+                self.assertTrue(writer.submit(self.sample))
+        self.assertEqual(writer.stats.failed, 1)
+        self.assertEqual(writer.stats.committed, 0)
+        self.addCleanup(self.check_saved, [])

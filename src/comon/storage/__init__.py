@@ -3,7 +3,7 @@
 import json
 import os
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import asdict, fields
 from importlib.resources import files
@@ -124,7 +124,18 @@ class RecordingStore:
             observation.validate_retry(previous)
 
     def save(self, observation: Observation) -> None:
-        """Check registered IDs, units and ranges before taking the write lock."""
+        self.save_batch((observation,))
+
+    def save_batch(self, observations: Sequence[Observation]) -> None:
+        """Commit a batch together or roll back all its attempts on failure."""
+        if not observations:
+            return
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            for observation in observations:
+                self._insert(observation)
+
+    def _insert(self, observation: Observation) -> None:
         data = json.loads(encode_observation(observation))
         key = str(observation.session.session_id)
         metrics = data.pop("metrics")
@@ -137,35 +148,33 @@ class RecordingStore:
         data["scheduled_utc"] = observation.timing.scheduled_utc.isoformat(
             timespec="microseconds"
         ).replace("+00:00", "Z")
-        with self._db:
-            self._db.execute("BEGIN IMMEDIATE")
-            self._check_append(observation)
-            self._db.execute(
-                "INSERT INTO targets VALUES (?,?) ON CONFLICT DO NOTHING",
-                (key, data["target_id"]),
-            )
-            self._db.execute(
-                """
-                INSERT INTO attempts (
-                    session_id, sequence, target_id, scheduled_utc, probe_id, probe_version,
-                    attempt, retry_of_sequence, outcome, last_stage, start_utc, finish_utc,
-                    duration_ms, lateness_ms, flags, arm, selected_ip, family, interface,
-                    connection_id, reused, idle_ms
-                ) VALUES (
-                    :session_id, :sequence, :target_id, :scheduled_utc, :probe_id, :probe_version,
-                    :attempt, :retry_of_sequence, :outcome, :last_stage, :start_utc, :finish_utc,
-                    :duration_ms, :lateness_ms, :flags, :arm, :selected_ip, :family, :interface,
-                    :connection_id, :reused, :idle_ms
-                )""",
-                data,
-            )
-            self._db.executemany(
-                "INSERT INTO metric_values VALUES (?,?,?,?,?,?)",
-                [
-                    (key, observation.sequence, i, m["id"], m["unit"], m["value"])
-                    for i, m in enumerate(metrics)
-                ],
-            )
+        self._check_append(observation)
+        self._db.execute(
+            "INSERT INTO targets VALUES (?,?) ON CONFLICT DO NOTHING",
+            (key, data["target_id"]),
+        )
+        self._db.execute(
+            """
+            INSERT INTO attempts (
+                session_id, sequence, target_id, scheduled_utc, probe_id, probe_version,
+                attempt, retry_of_sequence, outcome, last_stage, start_utc, finish_utc,
+                duration_ms, lateness_ms, flags, arm, selected_ip, family, interface,
+                connection_id, reused, idle_ms
+            ) VALUES (
+                :session_id, :sequence, :target_id, :scheduled_utc, :probe_id, :probe_version,
+                :attempt, :retry_of_sequence, :outcome, :last_stage, :start_utc, :finish_utc,
+                :duration_ms, :lateness_ms, :flags, :arm, :selected_ip, :family, :interface,
+                :connection_id, :reused, :idle_ms
+            )""",
+            data,
+        )
+        self._db.executemany(
+            "INSERT INTO metric_values VALUES (?,?,?,?,?,?)",
+            [
+                (key, observation.sequence, i, m["id"], m["unit"], m["value"])
+                for i, m in enumerate(metrics)
+            ],
+        )
 
     def observations(self, session_id: UUID) -> Iterator[Observation]:
         """Stream a single session in sequence order while the store is open."""

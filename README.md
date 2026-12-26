@@ -94,6 +94,62 @@ sqlite3 -readonly -header -column build-codex/example/recordings.sqlite3 \
    ORDER BY a.session_id, a.sequence, m.position;'
 ```
 
+## Background recording
+
+Use one `RecordingWriter` per new session. Its thread opens SQLite, registers
+the session and commits observations in submission order. Producers should
+assign sequence numbers and submit in the same order. For example, these
+three synthetic attempts start five simulated seconds apart.
+
+```sh
+uv run --locked python - <<'PY'
+import asyncio
+from pathlib import Path
+from uuid import uuid4
+
+from comon.observations import Arm, Connection, Outcome, Session, Stage
+from comon.probes import FakeClock, SyntheticProbe
+from comon.storage.writer import RecordingWriter
+from comon.timing import Timing
+
+async def main():
+    config = {"probe": "demo", "interval_ms": 5000}
+    session = Session(uuid4(), config, synthetic=True)
+    clock = FakeClock()
+    probe = SyntheticProbe(clock)
+    try:
+        async with RecordingWriter(Path("build-codex/series"), session.metadata, config) as writer:
+            for i in range(3):
+                clock.advance(i * config["interval_ms"] - clock.now_ms)
+                start = clock.read()
+                values = await probe.measure()
+                sample = session.observe(
+                    probe.describe(), Outcome.SUCCESS, Stage.COMPLETE, values,
+                    timing=Timing.capture(start, start, clock.read()),
+                    connection=Connection("demo", Arm.CONTROL),
+                )
+                if not writer.submit(sample):
+                    print("Queue full", sample.sequence)
+        print(session.metadata.session_id, writer.stats)
+    finally:
+        await probe.close()
+
+asyncio.run(main())
+PY
+```
+
+By default, up to 256 observations can be pending, including the batch being
+written. A batch starts writing at 32 observations or when the oldest queued
+sample has waited 250 ms, whichever comes first. SQLite contention and disk
+latency can extend commit time. A full queue rejects the newest submission
+and increments `dropped`. `True` means queued. Only committed records survive
+an abrupt shutdown reliably.
+
+Exiting the context drains accepted work. A write failure rolls back the
+batch, stops submissions and counts all unsaved work as `failed`. The context
+raises the error on exit. A single process permits one background writer
+per recording directory.
+
 ## Development
 
 ```sh
