@@ -4,6 +4,7 @@ import errno
 import os
 import shutil
 import sqlite3
+import sys
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from importlib.resources import files
@@ -16,6 +17,8 @@ _APPLICATION_ID = 0x434F4D4E  # COMN
 def _check_private(path: Path) -> None:
     if path.is_symlink():
         raise ValueError("Recording paths must not be symbolic links")
+    if sys.platform == "win32":
+        return  # Windows uses inherited access controls, not Unix owner IDs.
     if os.name == "posix":
         info = path.stat()
         if info.st_uid != os.getuid() or info.st_mode & 0o077:

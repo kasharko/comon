@@ -12,6 +12,7 @@ from comon.interchange import decode_observation
 from comon.observations import Arm, Connection, Outcome, Session, Stage
 from comon.probes import REGISTRY
 from comon.storage import open_store
+from comon.storage._database import _check_private
 from comon.timing import FakeClock, Timing
 
 
@@ -177,6 +178,18 @@ class StorageTests(unittest.TestCase):
         self.path.chmod(0o644)
         with self.assertRaises(PermissionError), open_store(self.directory):
             self.fail("Opened a world-readable database")
+
+    def test_windows_rejects_links_without_using_unix_ownership(self) -> None:
+        with (
+            patch("sys.platform", "win32"),
+            patch("os.getuid", create=True) as getuid,
+            patch.object(Path, "is_symlink", return_value=False) as linked,
+        ):
+            _check_private(self.directory)
+            getuid.assert_not_called()
+            linked.return_value = True
+            with self.assertRaisesRegex(ValueError, "symbolic links"):
+                _check_private(self.directory)
 
     def test_query_attempts_and_indexes_directly(self) -> None:
         with open_store(self.directory) as store:
