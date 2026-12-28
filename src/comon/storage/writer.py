@@ -3,7 +3,7 @@
 import asyncio
 from collections import deque
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Condition, Event, Thread
 from time import monotonic
@@ -11,7 +11,7 @@ from types import TracebackType
 from typing import Self
 
 from ..observations import Observation, SessionMetadata
-from . import open_store
+from . import Suppression, open_store
 
 _BATCH_WAIT_SECONDS = 0.25
 
@@ -22,6 +22,7 @@ class WriterStats:
     committed: int
     dropped: int
     failed: int
+    events: int = 0
 
 
 class RecordingWriter:
@@ -44,23 +45,49 @@ class RecordingWriter:
         self._config = deepcopy(config)
         self._capacity = capacity
         self._batch_size = min(batch_size, capacity)
-        self._queue: deque[tuple[float, Observation]] = deque()
+        self._queue: deque[tuple[float, Observation | Suppression]] = deque()
         self._condition = Condition()
+        self._interrupted = False
+        self._failure = asyncio.Event()
+        self._overflow: dict[tuple[str, str, str | None, int | None], Suppression] = {}
         self._ready = Event()
         self._thread = Thread(target=self._run, name="comon-sqlite")
         self._stopping = False
         self._error: Exception | None = None
+        self._events = 0
         self._pending = self._committed = self._dropped = self._failed = 0
 
     @property
     def stats(self) -> WriterStats:
         with self._condition:
             return WriterStats(
-                self._pending, self._committed, self._dropped, self._failed
+                self._pending,
+                self._committed,
+                self._dropped,
+                self._failed,
+                self._events,
             )
 
     def submit(self, observation: Observation) -> bool:
         """Queue in submission order. False means this new sample was dropped."""
+        return self._enqueue(observation)
+
+    def suppress(self, event: Suppression) -> None:
+        """Keep one summary per plan operation and reason under queue pressure."""
+        if not self._enqueue(event):
+            key = (event.reason, event.probe_id, event.target_id, event.family)
+            previous = self._overflow.get(key)
+            self._overflow[key] = replace(
+                previous or event,
+                skipped=None,
+                retry_of_sequence=None if previous else event.retry_of_sequence,
+                count=event.count + (previous.count if previous else 0),
+            )
+
+    async def wait_failed(self) -> None:
+        await self._failure.wait()
+
+    def _enqueue(self, observation: Observation | Suppression) -> bool:
         with self._condition:
             if self._error is not None:
                 raise RuntimeError("SQLite writer failed") from self._error
@@ -69,7 +96,8 @@ class RecordingWriter:
             if observation.session != self._metadata:
                 raise ValueError("Observation belongs to a different session")
             if self._pending >= self._capacity:
-                self._dropped += 1
+                if isinstance(observation, Observation) or observation.skipped:
+                    self._dropped += 1
                 return False
             self._queue.append((monotonic(), observation))
             self._pending += 1
@@ -77,6 +105,7 @@ class RecordingWriter:
             return True
 
     async def __aenter__(self) -> Self:
+        self._loop = asyncio.get_running_loop()
         self._thread.start()
         try:
             await asyncio.to_thread(self._ready.wait)
@@ -94,6 +123,7 @@ class RecordingWriter:
         exc: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
+        self._interrupted = exc_type is not None
         await self._stop()
         if self._error is not None:
             raise self._error
@@ -110,7 +140,7 @@ class RecordingWriter:
             await joined
             raise
 
-    def _next_batch(self) -> list[Observation]:
+    def _next_batch(self) -> list[Observation | Suppression]:
         with self._condition:
             while not self._stopping and len(self._queue) < self._batch_size:
                 timeout = None
@@ -125,13 +155,28 @@ class RecordingWriter:
     def _run(self) -> None:
         try:
             with open_store(self._directory) as store:
+                limit = self._config.get("recording_limit_bytes")
+                if isinstance(limit, int):
+                    store.limit_growth(limit)
                 store.create_session(self._metadata, self._config)
                 self._ready.set()
                 while batch := self._next_batch():
                     store.save_batch(batch)
                     with self._condition:
-                        self._committed += len(batch)
+                        for item in batch:
+                            if isinstance(item, Suppression):
+                                self._events += 1
+                                if item.skipped is None:
+                                    continue
+                            self._committed += 1
                         self._pending -= len(batch)
+                # Once stopping, the producer no longer mutates the summaries.
+                for event in self._overflow.values():
+                    store.save_batch([event])
+                    with self._condition:
+                        self._events += 1
+                if self._interrupted:
+                    store._finish("interrupted")
         except Exception as error:  # noqa: BLE001 - propagate worker failures on context exit
             with self._condition:
                 self._stopping = True
@@ -139,5 +184,6 @@ class RecordingWriter:
                 self._failed = self._pending
                 self._pending = 0
                 self._queue.clear()
+            self._loop.call_soon_threadsafe(self._failure.set)
         finally:
             self._ready.set()

@@ -1,0 +1,409 @@
+import asyncio
+import json
+import sqlite3
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from comon.configuration import parse_configuration
+from comon.observations import Outcome, Stage
+from comon.recording import run_recording
+from comon.storage import RecordingStore, open_store
+from comon.storage.export import export_session
+from comon.storage.writer import RecordingWriter
+from comon.timing import FakeClock, Quality
+
+
+def config(duration=1, **probe):
+    return parse_configuration(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "duration_s": duration,
+                "probes": [{"id": "demo", "interval_s": 1, **probe}],
+            }
+        )
+    )
+
+
+class RecordingTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name) / "private"
+        self.clock = FakeClock()
+
+    async def sleep(self, ms):
+        self.clock.advance(ms)
+
+    async def record(self, settings, **kwargs):
+        return await run_recording(
+            self.directory,
+            settings,
+            clock=self.clock.read,
+            sleep_ms=self.sleep,
+            **kwargs,
+        )
+
+    def read(self, report):
+        key = report.session.session_id
+        with open_store(self.directory) as store:
+            self.assertEqual(store.session_status(key), "completed")
+            return list(store.observations(key))
+
+    def events(self, report):
+        destination = self.directory.parent / "export"
+        export_session(self.directory, report.session.session_id, destination)
+        return [
+            json.loads(line)
+            for line in (destination / "events.jsonl").read_text().splitlines()
+        ]
+
+    async def test_real_writer_snapshot_retention_and_regular_schedule(self):
+        settings = config(3, retain=["demo.total"])
+        report = await self.record(settings)
+        rows = self.read(report)
+        self.assertEqual(report.stats.committed, 3)
+        self.assertEqual([r.sequence for r in rows], [1, 2, 3])
+        self.assertEqual([r.timing.scheduled_utc.second for r in rows], [0, 1, 2])
+        for r in rows:
+            self.assertTrue(r.synthetic)
+            self.assertEqual(r.values, {"demo.total": 30})
+            self.assertEqual(r.timing.duration_ms, 30)
+            self.assertEqual(r.timing.lateness_ms, 0)
+        with open_store(self.directory) as store:
+            self.assertEqual(
+                store.configuration(report.session.session_id), settings.snapshot()
+            )
+
+    async def test_timeout_preserves_progress_and_retry_parent(self):
+        closed = []
+
+        async def execute(work, result):
+            result.stage = Stage.CONNECTED
+            result.values["demo.connect"] = 9
+            if work.attempt == 1:
+                result.retry = True
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    closed.append(work.id)
+            result.outcome = Outcome.SUCCESS
+            result.stage = Stage.COMPLETE
+            result.values["demo.total"] = 25
+
+        report = await self.record(
+            config(max_attempts=2, timeout_ms=100), execute=execute
+        )
+        first, second = self.read(report)
+        self.assertEqual(closed, [1])
+        self.assertEqual(
+            (first.outcome, first.last_stage), (Outcome.TIMEOUT, Stage.CONNECTED)
+        )
+        self.assertEqual(first.values, {"demo.connect": 9, "demo.total": None})
+        self.assertEqual(first.timing.duration_ms, 100)
+        self.assertEqual(second.outcome, Outcome.SUCCESS)
+        self.assertEqual(second.retry_of_sequence, first.sequence)
+        self.assertEqual(second.timing.scheduled_utc, first.timing.scheduled_utc)
+
+    async def test_rejected_parent_never_retried(self):
+        attempts = []
+
+        async def execute(work, result):
+            attempts.append(work.attempt)
+            result.outcome = Outcome.REFUSAL
+            result.retry = True
+
+        with patch.object(RecordingWriter, "submit", return_value=False):
+            report = await self.record(config(max_attempts=2), execute=execute)
+        self.assertEqual(attempts, [1])
+        self.assertEqual(self.read(report), [])
+        self.assertEqual(self.events(report)[0]["details"]["reason"], "writer_full")
+
+    async def test_suspend_gap_is_one_skipped_row_and_counted_event(self):
+        async def sleep(ms):
+            if self.clock.now_ms == 30 and not self.clock.read().suspended_ms:
+                self.clock.suspend(2500)
+            else:
+                self.clock.advance(ms)
+
+        report = await run_recording(
+            self.directory, config(4), clock=self.clock.read, sleep_ms=sleep
+        )
+        first, gap, last = self.read(report)
+        self.assertEqual(first.outcome, Outcome.SUCCESS)
+        self.assertEqual(gap.outcome, Outcome.SKIPPED)
+        self.assertFalse(gap.attempted)
+        self.assertIn(Quality.SUSPEND, gap.timing.flags)
+        self.assertEqual(last.timing.scheduled_utc.second, 3)
+        (event,) = self.events(report)
+        self.assertEqual(event["kind"], "suppression")
+        self.assertEqual(event["details"]["reason"], "suspend")
+        self.assertEqual(event["details"]["count"], 2)
+        self.assertEqual(event["details"]["sequence"], gap.sequence)
+
+    async def test_cancellation_reaps_probe_and_flushes_partial_attempt(self):
+        started = asyncio.Event()
+        closed = asyncio.Event()
+
+        async def execute(work, result):
+            result.stage = Stage.CONNECTED
+            result.values["demo.connect"] = 5
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+        task = asyncio.create_task(
+            run_recording(self.directory, config(10), execute=execute)
+        )
+        await asyncio.wait_for(started.wait(), 3)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertTrue(closed.is_set())
+        with sqlite3.connect(self.directory / "recordings.sqlite3") as db:
+            self.assertEqual(
+                db.execute("SELECT outcome,last_stage FROM attempts").fetchall(),
+                [("cancelled", "connected")],
+            )
+            self.assertEqual(
+                db.execute("SELECT status FROM sessions").fetchone(), ("interrupted",)
+            )
+        db.close()
+
+    async def test_writer_failure_wakes_long_wait(self):
+        with (
+            patch.object(
+                RecordingStore,
+                "save_batch",
+                side_effect=sqlite3.OperationalError("full"),
+            ),
+            self.assertRaisesRegex(sqlite3.OperationalError, "full"),
+        ):
+            await asyncio.wait_for(
+                run_recording(self.directory, config(60, interval_s=40)), 3
+            )
+
+    async def test_reject_unsafe_plan_before_creating_session(self):
+        with self.assertRaisesRegex(ValueError, "recording_limit"):
+            await self.record(config().model_copy(update={"recording_limit_bytes": 1}))
+        self.assertFalse((self.directory / "recordings.sqlite3").exists())
+
+    def remote(self, **kw):
+        return parse_configuration(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "duration_s": 10,
+                    "targets": [
+                        {"id": "site", "host": "a.example.com", "families": [4]}
+                    ],
+                    "probes": [{"id": "tcp", "targets": ["site"], "max_attempts": 2}],
+                    **kw,
+                }
+            )
+        )
+
+    async def test_synthetic_resolution_and_retry_select_exact_addresses(self):
+        async def execute(work, result):
+            if work.operation.probe_id == "resolve":
+                result.addresses = ("1.1.1.1", "8.8.8.8")
+                result.outcome = Outcome.SUCCESS
+            elif work.attempt == 1:
+                result.outcome = Outcome.REFUSAL
+                result.stage = Stage.RESOLVED
+                result.retry = True
+            else:
+                result.outcome = Outcome.SUCCESS
+                result.stage = Stage.COMPLETE
+                result.values["tcp.connect"] = 0
+                result.interface = "fixture"
+                result.connection_id = "second"
+                result.reused = False
+                result.idle_ms = 25
+            result.observed_bytes = 200
+
+        with patch("socket.getaddrinfo", side_effect=AssertionError):
+            report = await self.record(self.remote(), execute=execute)
+        first, last = self.read(report)
+        self.assertEqual(first.outcome, Outcome.REFUSAL)
+        self.assertEqual(last.retry_of_sequence, first.sequence)
+        self.assertEqual(last.values, {"tcp.connect": 0})
+        self.assertEqual(last.connection.interface, "fixture")
+        self.assertEqual(last.connection.connection_id, "second")
+        self.assertEqual(last.connection.idle_ms, 25)
+        self.assertIs(last.connection.reused, False)
+        self.assertEqual(str(first.connection.selected_ip), "1.1.1.1")
+        self.assertEqual(str(last.connection.selected_ip), "8.8.8.8")
+        self.assertEqual(last.timing.lateness_ms, 4000)
+        self.assertEqual(report.observed_traffic_bytes, 600)
+
+    async def test_invalid_resolution_never_dials(self):
+        calls = []
+
+        async def execute(work, result):
+            calls.append(work.operation.probe_id)
+            result.addresses = ("1.1.1.1", "127.0.0.1")
+            result.outcome = Outcome.SUCCESS
+
+        report = await self.record(self.remote(), execute=execute)
+        self.assertEqual(calls, ["resolve"])
+        self.assertEqual(self.read(report)[0].outcome, Outcome.SKIPPED)
+        self.assertEqual(
+            self.events(report)[0]["details"]["reason"], "invalid_resolution"
+        )
+
+    async def test_remote_requires_explicit_fixture(self):
+        with self.assertRaisesRegex(ValueError, "synthetic"):
+            await self.record(self.remote())
+
+    async def test_traffic_suppresses_retry_without_fabricating_another_attempt(self):
+        async def execute(work, result):
+            if work.operation.probe_id == "resolve":
+                result.addresses = ("1.1.1.1",)
+                result.outcome = Outcome.SUCCESS
+            else:
+                result.observed_bytes = 3000
+                result.outcome = Outcome.REFUSAL
+                result.retry = True
+
+        report = await self.record(
+            self.remote(daily_traffic_bytes=3072), execute=execute
+        )
+        (first,) = self.read(report)
+        self.assertEqual(first.outcome, Outcome.REFUSAL)
+        (event,) = self.events(report)
+        self.assertEqual(event["details"]["reason"], "daily_traffic")
+        self.assertEqual(event["details"]["retry_of_sequence"], first.sequence)
+        self.assertEqual(report.stats.committed, 1)
+        self.assertEqual(report.stats.events, 1)
+
+    async def test_real_queue_overflow_is_counted_once_and_does_not_retry(self):
+        import threading
+
+        release = threading.Event()
+        save = RecordingStore.save_batch
+
+        def delayed(store, batch):
+            if not release.wait(5):
+                raise TimeoutError
+            save(store, batch)
+
+        attempts = []
+
+        async def execute(work, result):
+            attempts.append(work.attempt)
+            result.outcome = Outcome.SUCCESS if len(attempts) == 1 else Outcome.REFUSAL
+            result.retry = True
+
+        async def wait(ms):
+            self.clock.advance(ms)
+            if self.clock.now_ms >= 3000:
+                release.set()
+
+        try:
+            with (
+                patch.object(RecordingStore, "save_batch", delayed),
+                patch(
+                    "comon.recording.RecordingWriter",
+                    side_effect=lambda *args: RecordingWriter(*args, capacity=1),
+                ),
+            ):
+                report = await run_recording(
+                    self.directory,
+                    config(3, max_attempts=2),
+                    clock=self.clock.read,
+                    sleep_ms=wait,
+                    execute=execute,
+                )
+        finally:
+            release.set()
+        self.assertEqual(attempts, [1, 1, 1])
+        self.assertEqual(report.stats.dropped, 2)
+        self.assertEqual(report.stats.events, 1)
+        self.assertEqual(len(self.read(report)), 1)
+        (event,) = self.events(report)
+        self.assertEqual(event["details"]["count"], 2)
+        self.assertEqual(event["details"]["reason"], "writer_full")
+
+    async def test_probe_exception_retains_progress_and_next_cycle_runs(self):
+        async def execute(work, result):
+            if work.id == 1:
+                result.stage = Stage.CONNECTED
+                result.values["demo.connect"] = 3
+                raise RuntimeError("private diagnostic")
+            result.outcome = Outcome.SUCCESS
+            result.stage = Stage.COMPLETE
+
+        report = await self.record(config(2), execute=execute)
+        first, last = self.read(report)
+        self.assertEqual(first.outcome, Outcome.INTERNAL_ERROR)
+        self.assertEqual(first.values, {"demo.connect": 3, "demo.total": None})
+        self.assertEqual(last.outcome, Outcome.SUCCESS)
+
+    async def test_short_demo_timeout_never_reports_later_progress(self):
+        report = await self.record(config(timeout_ms=15))
+        (row,) = self.read(report)
+        self.assertEqual(row.outcome, Outcome.TIMEOUT)
+        self.assertEqual(row.timing.duration_ms, 15)
+        self.assertEqual(row.values, {"demo.connect": 10, "demo.total": None})
+
+    async def test_preflight_has_room_for_exported_suppression(self):
+        from comon.budgets import preview_recording
+
+        settings = self.remote()
+
+        async def execute(work, result):
+            result.outcome = Outcome.RESOLUTION_ERROR
+
+        report = await self.record(settings, execute=execute)
+        (event,) = self.events(report)
+        preview = preview_recording(settings, self.directory)
+        self.assertGreaterEqual(
+            preview["assumptions"]["event_bytes_per_attempt"],
+            len(json.dumps(event).encode()),
+        )
+
+    async def test_active_probe_cancelled_on_suspend_is_not_retried(self):
+        async def sleep(ms):
+            if not self.clock.read().suspended_ms:
+                self.clock.suspend(1200)
+            else:
+                self.clock.advance(ms)
+
+        async def execute(work, result):
+            result.retry = True
+            await asyncio.Event().wait()
+
+        report = await run_recording(
+            self.directory,
+            config(2, max_attempts=2),
+            clock=self.clock.read,
+            sleep_ms=sleep,
+            execute=execute,
+        )
+        cancelled, gap = self.read(report)
+        self.assertEqual(cancelled.outcome, Outcome.CANCELLED)
+        self.assertIn(Quality.SUSPEND, cancelled.timing.flags)
+        self.assertEqual(gap.outcome, Outcome.SKIPPED)
+
+    async def test_unexpected_database_growth_rolls_back_batch(self):
+        sizes = [10, 10, 1000000]
+        with (
+            patch.object(RecordingStore, "_database_bytes", side_effect=sizes),
+            self.assertRaisesRegex(OSError, "growth"),
+        ):
+            await self.record(
+                config().model_copy(update={"recording_limit_bytes": 300000})
+            )
+        with sqlite3.connect(self.directory / "recordings.sqlite3") as db:
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM attempts").fetchone()[0], 0
+            )
+            self.assertEqual(
+                db.execute("SELECT status FROM sessions").fetchone()[0], "interrupted"
+            )
+        db.close()

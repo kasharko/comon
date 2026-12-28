@@ -46,7 +46,8 @@ _ROW_INDEX = 256
 _METRIC_INDEX = 96
 _JSON_ROW = 1024
 _JSON_METRIC = 64
-_EVENT_ALLOWANCE = 64
+_EVENT_ALLOWANCE = 512
+_DB_EVENT = 256
 _LOG_FIXED = 64 * 1024
 _MANIFEST = 64 * 1024
 _WAL_BASE = 4 * _MIB + 32 * 1024
@@ -92,13 +93,14 @@ class ResourcePreview:
 
 
 def _estimate(plan: MeasurementPlan, duration: int, *, conservative: bool) -> Estimate:
-    traffic = daily = rows = metrics = writes = 0
+    traffic = daily = rows = metrics = writes = events = 0
     for op in plan.operations:
         if op.probe_id not in _TRAFFIC:
             raise ValueError(f"No traffic estimate for {op.probe_id}")
         attempts = op.attempts_per_start if conservative else 1
         starts = count_starts(duration, op.interval_s)
         count = starts * attempts
+        events += count
         traffic += count * _TRAFFIC[op.probe_id]
         daily += (
             min(starts, count_starts(_DAY, op.interval_s))
@@ -115,9 +117,13 @@ def _estimate(plan: MeasurementPlan, duration: int, *, conservative: bool) -> Es
 
     payload = rows * _ROW + metrics * _METRIC
     indexes = rows * _ROW_INDEX + metrics * _METRIC_INDEX
-    events = rows * _EVENT_ALLOWANCE
-    database = allowance(_DB_FIXED + payload + indexes + events)
-    export = allowance(_MANIFEST + rows * _JSON_ROW + metrics * _JSON_METRIC + events)
+    database = allowance(_DB_FIXED + payload + indexes + events * _DB_EVENT)
+    export = allowance(
+        _MANIFEST
+        + rows * _JSON_ROW
+        + metrics * _JSON_METRIC
+        + events * _EVENT_ALLOWANCE
+    )
     wal = allowance(_WAL_BASE + writes * _WAL_PER_WRITE)
     return Estimate(
         traffic_bytes=traffic,
@@ -216,6 +222,7 @@ def preview_recording(
             "metric_index_bytes": _METRIC_INDEX,
             "json_row_bytes": _JSON_ROW,
             "json_metric_bytes": _JSON_METRIC,
+            "database_event_bytes_per_attempt": _DB_EVENT,
             "event_bytes_per_attempt": _EVENT_ALLOWANCE,
             "manifest_bytes": _MANIFEST,
             "export_headroom_bytes": EXPORT_CHUNK_BYTES,
@@ -245,11 +252,11 @@ def attempt_cost(operation: PlannedOperation) -> tuple[int, int]:
     """Provisional traffic and database growth charged before each dispatch."""
     traffic = _TRAFFIC[operation.probe_id]
     if not operation.requested:
-        return traffic, 0
+        return traffic, _DB_EVENT * 3 // 2
     size = (
         _ROW
         + _ROW_INDEX
-        + _EVENT_ALLOWANCE
+        + _DB_EVENT
         + len(operation.retain) * (_METRIC + _METRIC_INDEX)
     )
     return traffic, (3 * size + 1) // 2

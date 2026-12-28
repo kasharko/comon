@@ -2,7 +2,8 @@
 
 CoMon is a home network diagnostics project. The current demo simulates
 one operation with a fake clock. It sends no network traffic and saves
-no recordings.
+no recordings. The Python recording service can save a series of synthetic
+measurements to SQLite.
 
 ## Run the demo
 
@@ -49,7 +50,7 @@ mode. Omit `retain` to keep all metrics or use `[]` to keep only attempt
 metadata. `ChartPreferences.visible` controls display separately.
 Pass the parsed configuration to `Session` and its `snapshot()` to storage.
 
-The following TCP settings are accepted for configuration only. No TCP
+TCP settings support planning and injected synthetic fixtures. No TCP
 implementation, DNS lookup or target approval is included at this stage.
 
 ```json
@@ -66,7 +67,7 @@ families. For IP literals specify only their matching family. TCP accepts
 intervals of at least 5 seconds and timeouts up to 5000 ms. Duration
 defaults to one hour. Provisional limits are 31 days and three attempts
 including the first. The default `recording_limit_bytes` is 1 GiB and
-`daily_traffic_bytes` is 100 MiB. Budget enforcement comes later.
+`daily_traffic_bytes` is 100 MiB.
 
 ## Preview measurement counts
 
@@ -278,58 +279,64 @@ sqlite3 -readonly -header -column build-codex/example/recordings.sqlite3 \
 
 ## Background recording
 
-Use one `RecordingWriter` per new session. Its thread opens SQLite, registers
-the session and commits observations in submission order. Producers should
-assign sequence numbers and submit in the same order. For example, these
-three synthetic attempts start five simulated seconds apart.
+Run a three-second synthetic recording. This uses the real event loop,
+the scheduler and one SQLite writer thread. The example creates a private
+directory with a random device ID and adds a new session on each run.
 
 ```sh
 uv run --locked python - <<'PY'
 import asyncio
 from pathlib import Path
-from uuid import uuid4
 
-from comon.observations import Arm, Connection, Outcome, Session, Stage
-from comon.probes import FakeClock, SyntheticProbe
-from comon.storage.writer import RecordingWriter
-from comon.timing import Timing
+from comon.configuration import parse_configuration
+from comon.recording import run_recording
+from comon.storage import open_store
 
-async def main():
-    config = {"probe": "demo", "interval_ms": 5000}
-    session = Session(uuid4(), config, synthetic=True)
-    clock = FakeClock()
-    probe = SyntheticProbe(clock)
-    try:
-        async with RecordingWriter(Path("build-codex/series"), session.metadata, config) as writer:
-            for i in range(3):
-                clock.advance(i * config["interval_ms"] - clock.now_ms)
-                start = clock.read()
-                values = await probe.measure()
-                sample = session.observe(
-                    probe.describe(), Outcome.SUCCESS, Stage.COMPLETE, values,
-                    timing=Timing.capture(start, start, clock.read()),
-                    connection=Connection("demo", Arm.CONTROL),
-                )
-                if not writer.submit(sample):
-                    print("Queue full", sample.sequence)
-        print(session.metadata.session_id, writer.stats)
-    finally:
-        await probe.close()
-
-asyncio.run(main())
+directory = Path("build-codex/series")
+config = parse_configuration("""
+{
+  "schema_version": "1.0", "duration_s": 3,
+  "probes": [{"id": "demo", "interval_s": 1}]
+}
+""")
+report = asyncio.run(run_recording(directory, config))
+key = report.session.session_id
+with open_store(directory) as store:
+    print(key, store.session_status(key), report.stats)
+    for row in store.observations(key):
+        print(row.sequence, row.timing.scheduled_utc, row.outcome, row.values)
 PY
 ```
 
-By default, up to 256 observations can be pending, including the batch being
-written. A batch starts writing at 32 observations or when the oldest queued
-sample has waited 250 ms, whichever comes first. SQLite contention and disk
-latency can extend commit time. A full queue rejects the newest submission
-and increments `dropped`. `True` means queued. Only committed records survive
-an abrupt shutdown reliably.
+Expect three successes one second apart on an idle machine. The demo
+simulates 10 ms to connect and 30 ms total. Actual elapsed time can vary.
+The service checks the plan before opening a session. TCP and lookup work
+require an explicitly supplied synthetic executor. No live adapter is enabled.
 
-Exiting the context drains accepted work. A write failure rolls back the
-batch, stops submissions and counts all unsaved work as `failed`. The context
-raises the error on exit.
+A probe updates its `ProbeResult` as stages finish. Timeouts keep partial
+values and can retry within the configured attempt count. Other failures
+require an explicit retry request. A retry can only reference a failed
+observation accepted by the writer. Both pass through the same ordered queue.
+
+Skipped measurements have no start time or measured values. The writer
+commits the skipped row and its `suppression` event together. A long gap
+uses one row and a count. Skipped setup work and suppressed retries use
+events alone. Exported events appear in `events.jsonl`.
+
+The writer accepts up to 256 pending items by default, including the batch
+being written. Batches start at 32 items or after 250 ms of queueing.
+A full queue drops the newest sample and increments `dropped`. The writer
+groups overflow notices by operation and reason for saving at shutdown.
+`committed` counts observations, including skipped rows. `events` counts
+saved event records separately.
+An abrupt exit can lose uncommitted batches and these summaries.
+
+Cancelling the recording task stops active probes, drains accepted results
+and marks the session interrupted. SQLite failures wake the recording and
+propagate to the caller. The writer rolls back a batch if SQLite page growth
+exceeds the recording limit. WAL space is budgeted separately. Estimates
+allow 256 database bytes and 512 export bytes per possible suppression event
+before the storage margin, including setup operations.
 
 ## Recovery and database upgrades
 

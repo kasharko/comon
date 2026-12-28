@@ -1,11 +1,62 @@
 """Probe descriptions and a deterministic offline implementation."""
 
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Protocol
 
 from .timing import FakeClock, Reading
 
-__all__ = ["REGISTRY", "FakeClock", "Metric", "Probe", "ProbeSpec", "SyntheticProbe"]
+__all__ = [
+    "REGISTRY",
+    "FakeClock",
+    "Metric",
+    "Outcome",
+    "Probe",
+    "ProbeResult",
+    "ProbeSpec",
+    "Stage",
+    "SyntheticProbe",
+]
+
+
+class Outcome(StrEnum):
+    SUCCESS = "success"
+    TIMEOUT = "timeout"
+    REFUSAL = "refusal"
+    RESOLUTION_ERROR = "resolution_error"
+    TLS_ERROR = "tls_error"
+    PROTOCOL_ERROR = "protocol_error"
+    UNSUPPORTED = "unsupported"
+    SKIPPED = "skipped"
+    CANCELLED = "cancelled"
+    INTERNAL_ERROR = "internal_error"
+
+
+class Stage(StrEnum):
+    NONE = "none"
+    RESOLVED = "resolved"
+    CONNECTED = "connected"
+    TLS_ESTABLISHED = "tls_established"
+    REQUEST_SENT = "request_sent"
+    FIRST_BYTE = "first_byte"
+    COMPLETE = "complete"
+
+
+@dataclass
+class ProbeResult:
+    """One attempt's progress, still available after cancellation."""
+
+    outcome: Outcome = Outcome.INTERNAL_ERROR
+    stage: Stage = Stage.NONE
+    values: dict[str, int | float | None] = field(default_factory=dict)
+    retry: bool = False
+    observed_bytes: int = 0
+    addresses: tuple[str, ...] = ()
+    interface: str | None = None
+    connection_id: str | None = None
+    reused: bool | None = None
+    idle_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -87,8 +138,20 @@ class Probe(Protocol):
     def read_clock(self) -> Reading: ...
     def describe(self) -> ProbeSpec: ...
     def available(self) -> bool: ...
-    async def measure(self) -> dict[str, int]: ...
+    async def measure(self) -> ProbeResult: ...
     async def close(self) -> None: ...
+
+
+async def simulate_demo(
+    result: ProbeResult, sleep_ms: Callable[[int], Awaitable[None]]
+) -> None:
+    await sleep_ms(10)
+    result.stage = Stage.CONNECTED
+    result.values["demo.connect"] = 10
+    await sleep_ms(20)
+    result.values["demo.total"] = 30
+    result.stage = Stage.COMPLETE
+    result.outcome = Outcome.SUCCESS
 
 
 class SyntheticProbe:
@@ -105,17 +168,16 @@ class SyntheticProbe:
     def available(self) -> bool:
         return not self._closed
 
-    async def measure(self) -> dict[str, int]:
+    async def measure(self) -> ProbeResult:
         if not self.available():
             raise RuntimeError("Probe is closed")
-        start = self._clock.now_ms
-        self._clock.advance(10)
-        connected = self._clock.now_ms
-        self._clock.advance(20)
-        return {
-            "demo.connect": connected - start,
-            "demo.total": self._clock.now_ms - start,
-        }
+
+        async def advance(ms: int) -> None:
+            self._clock.advance(ms)
+
+        result = ProbeResult()
+        await simulate_demo(result, advance)
+        return result
 
     async def close(self) -> None:
         self._closed = True

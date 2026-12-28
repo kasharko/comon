@@ -15,33 +15,12 @@ from ._json import configuration_hash as configuration_hash  # noqa: PLC0414 - p
 from ._json import configuration_json
 from .configuration import RecordingConfig, parse_configuration
 from .probes import REGISTRY, ProbeSpec
+from .probes import Outcome as Outcome  # noqa: PLC0414 - public re-export
+from .probes import Stage as Stage  # noqa: PLC0414 - public re-export
 from .timing import Timing
 
 SCHEMA_VERSION = "1.0"
 SELECTIVE_SCHEMA_VERSION = "1.1"
-
-
-class Outcome(StrEnum):
-    SUCCESS = "success"
-    TIMEOUT = "timeout"
-    REFUSAL = "refusal"
-    RESOLUTION_ERROR = "resolution_error"
-    TLS_ERROR = "tls_error"
-    PROTOCOL_ERROR = "protocol_error"
-    UNSUPPORTED = "unsupported"
-    SKIPPED = "skipped"
-    CANCELLED = "cancelled"
-    INTERNAL_ERROR = "internal_error"
-
-
-class Stage(StrEnum):
-    NONE = "none"
-    RESOLVED = "resolved"
-    CONNECTED = "connected"
-    TLS_ESTABLISHED = "tls_established"
-    REQUEST_SENT = "request_sent"
-    FIRST_BYTE = "first_byte"
-    COMPLETE = "complete"
 
 
 def installation_id(state_dir: Path) -> UUID:

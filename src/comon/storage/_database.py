@@ -103,10 +103,14 @@ def _initialize(db: sqlite3.Connection, directory: Path, owner: bool) -> None:
     )
 
 
-@contextmanager
-def connection(directory: Path) -> Iterator[tuple[sqlite3.Connection, bool]]:
+def prepare_directory(directory: Path) -> None:
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     _check_private(directory)
+
+
+@contextmanager
+def connection(directory: Path) -> Iterator[tuple[sqlite3.Connection, bool]]:
+    prepare_directory(directory)
     path = directory / "recordings.sqlite3"
     lock_path = directory / "writer.lock"
     _private_file(path)

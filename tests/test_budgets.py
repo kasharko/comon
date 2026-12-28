@@ -193,5 +193,12 @@ class BudgetTests(unittest.TestCase):
         )
 
     def test_actual_cap_can_reject_export_alone(self):
-        request = config([{"id": "demo", "interval_s": 1}], duration_s=650000)
+        request = config([{"id": "demo", "interval_s": 1}], duration_s=500000)
         self.assertEqual(estimate_resources(request, DISK).violations, ("export_size",))
+
+    def test_suppression_allowances_can_exceed_both_caps(self):
+        request = config([{"id": "demo", "interval_s": 1}], duration_s=650000)
+        self.assertEqual(
+            estimate_resources(request, DISK).violations,
+            ("recording_limit", "export_size"),
+        )

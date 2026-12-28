@@ -4,15 +4,36 @@ import json
 import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager, suppress
-from dataclasses import asdict, fields
+from dataclasses import asdict, dataclass, fields
+from datetime import datetime
 from itertools import groupby
 from pathlib import Path
 from uuid import UUID
 
 from ..interchange import MAX_RECORD_BYTES, decode_observation, encode_observation
-from ..observations import Connection, Observation, SessionMetadata, configuration_hash
+from ..observations import (
+    Connection,
+    Observation,
+    Outcome,
+    SessionMetadata,
+    configuration_hash,
+)
 from ..timing import Timing
 from ._database import check_space, connection
+
+
+@dataclass(frozen=True)
+class Suppression:
+    session: SessionMetadata
+    occurred_utc: datetime
+    reason: str
+    probe_id: str
+    target_id: str | None
+    family: int | None
+    scheduled_ms: int
+    count: int = 1
+    skipped: Observation | None = None
+    retry_of_sequence: int | None = None
 
 
 @contextmanager
@@ -50,6 +71,21 @@ class RecordingStore:
         self._db = db
         self._directory = directory
         self._owner = owner
+        self._ceiling: int | None = None
+
+    def _database_bytes(self) -> int:
+        # Page count includes the current transaction, even before a WAL checkpoint.
+        pages, size = self._db.execute(
+            "SELECT page_count, page_size FROM pragma_page_count, pragma_page_size"
+        ).fetchone()
+        return int(pages) * int(size)
+
+    def limit_growth(self, allowance: int) -> None:
+        self._ceiling = self._database_bytes() + allowance
+
+    def _check_growth(self) -> None:
+        if self._ceiling is not None and self._database_bytes() > self._ceiling:
+            raise OSError("Recording exceeds database growth limit")
 
     def _before_write(self, required: int) -> None:
         if not self._owner:
@@ -83,6 +119,8 @@ class RecordingStore:
                 "INSERT INTO configuration_snapshots VALUES (?,?)",
                 (str(metadata.session_id), settings),
             )
+
+            self._check_growth()
 
     def _insert_session(self, metadata: SessionMetadata) -> None:
         self._db.execute(
@@ -126,7 +164,7 @@ class RecordingStore:
     def save(self, observation: Observation) -> None:
         self.save_batch((observation,))
 
-    def save_batch(self, observations: Sequence[Observation]) -> None:
+    def save_batch(self, observations: Sequence[Observation | Suppression]) -> None:
         """Commit a batch together or roll back all its attempts on failure."""
         if not observations:
             return
@@ -134,7 +172,40 @@ class RecordingStore:
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
             for observation in observations:
-                self._insert(observation)
+                if isinstance(observation, Suppression):
+                    self._suppress(observation)
+                else:
+                    self._insert(observation)
+            self._check_growth()
+
+    def _suppress(self, event: Suppression) -> None:
+        key = event.session.session_id
+        if self.session_status(key) != "recording" or event.count < 1:
+            raise ValueError("Invalid suppression")
+        sample = event.skipped
+        if sample:
+            if sample.session != event.session or sample.outcome != Outcome.SKIPPED:
+                raise ValueError("Expected skipped observation in the same session")
+            self._insert(sample)
+        details = {
+            "reason": event.reason,
+            "retry_of_sequence": event.retry_of_sequence,
+            "probe_id": event.probe_id,
+            "target_id": event.target_id,
+            "family": event.family,
+            "scheduled_ms": event.scheduled_ms,
+            "count": event.count,
+            "sequence": sample.sequence if sample else None,
+        }
+        self._db.execute(
+            "INSERT INTO events(session_id, occurred_utc, kind, details_json) VALUES (?,?,?,?)",
+            (
+                str(key),
+                event.occurred_utc.isoformat().replace("+00:00", "Z"),
+                "suppression",
+                json.dumps(details),
+            ),
+        )
 
     def _insert(self, observation: Observation) -> None:
         data = json.loads(encode_observation(observation))

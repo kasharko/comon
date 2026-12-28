@@ -153,7 +153,7 @@ class Scheduler:
     def in_flight(self) -> int:
         return len(self._active)
 
-    def _elapsed(self, reading: Reading) -> int:
+    def elapsed(self, reading: Reading) -> int:
         return (
             reading.monotonic_ms
             - self._origin.monotonic_ms
@@ -176,13 +176,13 @@ class Scheduler:
         observed_bytes: int = 0,
         retry: bool = False,
         success: bool = True,
-    ) -> None:
-        """Acknowledge resource cleanup. Only a successful lookup unlocks a dial."""
+    ) -> bool:
+        """Acknowledge resource cleanup. Return whether a retry was queued."""
         if type(observed_bytes) is not int or observed_bytes < 0:
             raise ValueError("Invalid byte count")
         work, slot = self._active.pop(work_id)
         reading = self._clock()
-        now = self._elapsed(reading)
+        now = self.elapsed(reading)
         estimate, _ = attempt_cost(work.operation)
         if estimate and observed_bytes > estimate:
             excess = observed_bytes - estimate
@@ -198,23 +198,24 @@ class Scheduler:
             or now >= min(self._end, work.scheduled_ms + slot.op.interval_s * 1000)
         ):
             slot.failure = "dependency_timeout"
-            return
+            return False
         if retry and work.attempt < slot.op.attempts_per_start:
             slot.attempt += 1
             slot.pending = work.scheduled_ms
-            return
+            return True
         if cancelled:
             slot.failure = "dependency_timeout"
-            return
+            return False
         if not success or retry:
             slot.failure = "dependency_failed"
-            return
+            return False
         if slot.op.probe_id == "resolve":
             slot.addresses = _validated(addresses, slot.op.family)
             if not slot.addresses:
                 slot.failure = "invalid_resolution"
-                return
+                return False
         slot.completed = work.scheduled_ms
+        return False
 
     def _release(
         self, slot: _Slot, now: int, slept: bool, skips: list[Skipped]
@@ -296,7 +297,7 @@ class Scheduler:
             or reading.suspended_ms < self._previous.suspended_ms
         ):
             raise ValueError("Clock counters cannot go backwards")
-        now = self._elapsed(reading)
+        now = self.elapsed(reading)
         slept = reading.suspended_ms > self._previous.suspended_ms
         self._previous = reading
         if slept:
