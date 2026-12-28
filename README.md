@@ -148,10 +148,57 @@ export and 1 MiB of export headroom. The WAL allowance assumes a 60-second
 live export window. Longer snapshots can require more space. Separate
 volumes must each preserve the larger of 512 MiB and 5% of capacity.
 
-`fits` checks the conservative scenario against storage and traffic limits.
+`fits` checks the conservative scenario against storage, traffic and start rate limits.
 Review `violations` if false. When possible, `suggested_duration_s` gives
 the longest shorter run that fits these estimates without changing intervals.
-This check does not authorize network traffic or guarantee scheduling capacity.
+For a `rate_limit` violation, multiply remote intervals by
+`required_interval_factor` and preview again. This includes lookups and all
+retries. Shortening a run cannot fix its sustained start rate.
+
+## Simulate scheduling offline
+
+`Scheduler.advance()` returns work to start, IDs to cancel, skipped operations
+with reasons and counts, and the delay until the next decision. Call it again
+on completion or when the delay expires. Call `finish()` once per start, after
+cleanup, including for cancellations. The scheduler opens no sockets and
+starts no timers or database writes.
+
+Remote work shares four slots. Specifying `control_targets` reserves one for
+controls. The least recently started eligible operation goes first. The global
+limit is one start per second on average with a burst of two. Each target and
+each selected IP allows two active operations and one start every two seconds.
+Two names resolving to the same IP therefore share its limits. Supply synthetic
+addresses to `finish()` for lookup operations.
+
+Each start reserves estimated traffic and database space, leaving room for
+logs and the WAL. Reported traffic above the estimate reduces the remaining
+24-hour allowance. Pass updated disk readings to `advance(disk=...)`.
+A missed wake by more than 250 ms drops stale work. Reported sleep counts
+toward the run duration and cancels outstanding work. The next measurement
+keeps its original schedule.
+
+Try a 16-second sleep just after the first measurement at a five-second
+interval. Expect three skipped measurements and 4,000 ms until the next start.
+
+```sh
+uv run --locked python - <<'PY'
+from comon.budgets import DiskSpace
+from comon.configuration import parse_configuration
+from comon.scheduler import Scheduler
+from comon.timing import FakeClock
+
+config = parse_configuration("""
+{"schema_version":"1.0", "duration_s":30,
+ "probes":[{"id":"demo", "interval_s":5}]}
+""")
+clock = FakeClock()
+scheduler = Scheduler(config, clock.read, disk=DiskSpace(10**10, 8*10**9))
+scheduler.finish(scheduler.advance().starts[0].id)
+clock.suspend(16_000)
+step = scheduler.advance()
+print([(s.reason, s.count) for s in step.skipped], step.delay_ms)
+PY
+```
 
 ## Observation model
 

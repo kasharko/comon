@@ -1,7 +1,9 @@
 """Pure recording previews. No name resolution, timing or dispatch."""
 
 from dataclasses import asdict, dataclass, replace
+from fractions import Fraction
 from ipaddress import ip_address
+from math import ceil
 
 from .configuration import ProbeSettings, RecordingConfig, Target
 from .probes import REGISTRY, ProbeSpec
@@ -86,9 +88,24 @@ class MeasurementPlan:
         """Run-wide average if every available retry is used."""
         return self.max_attempts * 60 / self.duration_s
 
+    @property
+    def required_interval_factor(self) -> int:
+        """Whole multiplier satisfying both sustained remote start limits."""
+        rates: dict[str, Fraction] = {}
+        for op in self.operations:
+            if op.target_id:
+                rate = Fraction(op.attempts_per_start, op.interval_s)
+                rates[op.target_id] = rates.get(op.target_id, Fraction()) + rate
+        return max(
+            1,
+            ceil(sum(rates.values())),
+            ceil(2 * max(rates.values(), default=Fraction())),
+        )
+
     def preview(self) -> dict[str, object]:
         return {
             "config_hash": self.config_hash,
+            "required_interval_factor": self.required_interval_factor,
             "duration_s": self.duration_s,
             "operations": [
                 {

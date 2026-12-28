@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .configuration import RecordingConfig
-from .planner import MeasurementPlan, build_plan, count_starts
+from .planner import MeasurementPlan, PlannedOperation, build_plan, count_starts
 from .storage._database import reserve_bytes
 from .storage.export import EXPORT_CHUNK_BYTES, MAX_EXPORT_BYTES, MAX_RECORDS
 
@@ -165,7 +165,9 @@ def estimate_resources(
     high = _estimate(plan, plan.duration_s, conservative=True)
     reasons = violations(high)
     suggestion = None
-    if reasons:
+    if plan.required_interval_factor > 1:
+        reasons += ("rate_limit",)
+    elif reasons:
         # With fixed intervals every cost is monotonic in the duration.
         low, high_s = 0, plan.duration_s
         while high_s - low > 1:
@@ -237,3 +239,20 @@ def preview_recording(
         "violations": list(result.violations),
         "suggested_duration_s": result.suggested_duration_s,
     }
+
+
+def attempt_cost(operation: PlannedOperation) -> tuple[int, int]:
+    """Provisional traffic and database growth charged before each dispatch."""
+    traffic = _TRAFFIC[operation.probe_id]
+    if not operation.requested:
+        return traffic, 0
+    size = (
+        _ROW
+        + _ROW_INDEX
+        + _EVENT_ALLOWANCE
+        + len(operation.retain) * (_METRIC + _METRIC_INDEX)
+    )
+    return traffic, (3 * size + 1) // 2
+
+
+INITIAL_DATABASE_BYTES = _DB_FIXED * 3 // 2
