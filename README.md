@@ -108,6 +108,51 @@ Compatible prerequisites with the same probe, target and family are shared.
 Conflicting intervals, deadlines or attempt limits are rejected. Budget
 checks, start times and real TCP connections are outside this preview.
 
+## Check recording and export budgets
+
+Call `preview_recording` outside the event loop. Pass existing directories
+for the recording and, optionally, the intended export volume. This reads
+disk capacity and free space without creating files or contacting targets.
+
+```sh
+uv run --locked python - <<'PY'
+import json
+from pathlib import Path
+from comon.budgets import preview_recording
+from comon.configuration import parse_configuration
+
+config = parse_configuration("""
+{
+  "schema_version": "1.0",
+  "duration_s": 3600,
+  "targets": [{"id": "web", "host": "example.com", "families": [4]}],
+  "probes": [{"id": "tcp", "targets": ["web"], "max_attempts": 2}]
+}
+""")
+print(json.dumps(preview_recording(config, Path(".")), indent=2))
+PY
+```
+
+The preview includes the operation plan and two **provisional** scenarios.
+`scheduled` assumes one attempt per start. `conservative` uses every retry
+and adds 50% to storage estimates. The assumptions are included in the
+output. These scenarios are estimates, not statistical confidence limits.
+CPU and observed traffic stay unknown. Traffic allows 512 bytes per
+hostname lookup and 1,024 per TCP attempt. The daily check uses up to
+24 hours of starts, even on multi-day runs. It cannot guarantee a billing limit.
+
+SQLite growth includes rows, retained metrics, indexes, events and fixed
+costs. Export size estimates JSON lines and the manifest separately.
+Peak space includes logs, the SQLite write-ahead log (WAL), one staged
+export and 1 MiB of export headroom. The WAL allowance assumes a 60-second
+live export window. Longer snapshots can require more space. Separate
+volumes must each preserve the larger of 512 MiB and 5% of capacity.
+
+`fits` checks the conservative scenario against storage and traffic limits.
+Review `violations` if false. When possible, `suggested_duration_s` gives
+the longest shorter run that fits these estimates without changing intervals.
+This check does not authorize network traffic or guarantee scheduling capacity.
+
 ## Observation model
 
 Each attempt produces one immutable observation identified by its session

@@ -18,6 +18,7 @@ from ._database import _check_private, _initialize, check_space
 
 MAX_EXPORT_BYTES = 1024**3
 MAX_RECORDS = 2_000_000
+EXPORT_CHUNK_BYTES = 1024**2
 EXCLUSIONS = ["configuration", "markers", "capabilities", "uncommitted_work"]
 
 
@@ -86,8 +87,8 @@ class _Output:
                     raise ValueError("Session export exceeds size limit")
                 if self.total > self.checked_until:
                     stream.flush()
-                    check_space(self.directory, 1024**2)
-                    self.checked_until = self.total - len(record) + 1024**2
+                    check_space(self.directory, EXPORT_CHUNK_BYTES)
+                    self.checked_until = self.total - len(record) + EXPORT_CHUNK_BYTES
                 stream.write(record)
                 digest.update(record)
                 count += 1

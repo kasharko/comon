@@ -113,6 +113,11 @@ class MeasurementPlan:
 type _Key = tuple[str, str | None, int | None]
 
 
+def count_starts(duration_s: int, interval_s: int) -> int:
+    """Count starts at zero and each interval strictly before the end."""
+    return (duration_s + interval_s - 1) // interval_s
+
+
 def build_plan(config: RecordingConfig) -> MeasurementPlan:
     """Expand requested probes in stable dependency-first order."""
     targets = {t.id: t for t in config.targets}
@@ -183,7 +188,7 @@ def build_plan(config: RecordingConfig) -> MeasurementPlan:
             interval_s=interval,
             timeout_ms=timeout,
             attempts_per_start=settings.max_attempts,
-            scheduled=(config.duration_s + interval - 1) // interval,
+            scheduled=count_starts(config.duration_s, interval),
             dependencies=tuple(dependencies),
             requested=requested,
             retain=settings.retain if requested else (),

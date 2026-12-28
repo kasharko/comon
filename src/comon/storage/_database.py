@@ -36,9 +36,14 @@ def _private_file(path: Path) -> None:
     _check_private(path)
 
 
+def reserve_bytes(total: int) -> int:
+    """Keep 512 MiB or 5% of the volume free, whichever is larger."""
+    return max(512 * 1024**2, (total + 19) // 20)
+
+
 def check_space(directory: Path, required: int = 0) -> None:
     usage = shutil.disk_usage(directory)
-    reserve = max(512 * 1024**2, (usage.total + 19) // 20)
+    reserve = reserve_bytes(usage.total)
     if usage.free - required <= reserve:
         raise OSError(errno.ENOSPC, "Recording would use reserved disk space")
 
