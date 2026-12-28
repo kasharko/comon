@@ -26,13 +26,29 @@ class ProbeSpec:
     default_interval_s: int
     minimum_interval_s: int
     timeout_ms: int
-    network_bytes: int
-    storage_bytes: int
+    network_bytes: int | None
+    storage_bytes: int | None
     retention: str
     version: str
+    requires_target: bool = False
 
 
 REGISTRY = {
+    # Configuration metadata only. No TCP adapter is registered for execution.
+    "tcp": ProbeSpec(
+        id="tcp",
+        label_key="probe.tcp",
+        metrics=(Metric("tcp.connect", "metric.tcp.connect", "ms", 0, 5000),),
+        prerequisites=(),
+        default_interval_s=20,
+        minimum_interval_s=5,
+        timeout_ms=5000,
+        network_bytes=None,
+        storage_bytes=None,
+        retention="recording",
+        version="1",
+        requires_target=True,
+    ),
     "demo": ProbeSpec(
         id="demo",
         label_key="probe.demo",
@@ -48,7 +64,7 @@ REGISTRY = {
         storage_bytes=0,
         retention="memory",
         version="1",
-    )
+    ),
 }
 
 

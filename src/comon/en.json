@@ -1,4 +1,6 @@
 {
+  "probe.tcp": "Fresh TCP connection",
+  "metric.tcp.connect": "TCP connection time",
   "probe.demo": "Synthetic demo (offline)",
   "metric.connect": "Connection time",
   "metric.total": "Total time"

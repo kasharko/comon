@@ -16,10 +16,10 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .._json import unique_object
 from ..interchange import (
     MAX_RECORD_BYTES,
     _check_version,
-    _unique_object,
     _validate_metadata,
     decode_observation,
 )
@@ -80,7 +80,7 @@ def _open(path: Path) -> BinaryIO:
 
 def _parse(text: str) -> dict[str, object]:
     try:
-        data = json.loads(text, object_pairs_hook=_unique_object)
+        data = json.loads(text, object_pairs_hook=unique_object)
     except RecursionError:
         raise ValueError("Excessive JSON nesting") from None
     if not isinstance(data, dict):
@@ -151,6 +151,7 @@ def _restore(
     with db:
         store._insert_session(manifest.session)
     units: dict[str, str] = {}
+    retention: dict[str, tuple[str, ...]] = {}
     last = 0
     lines = _lines(source / "observations.jsonl", manifest.files["observations.jsonl"])
     for batch in batched(lines, 32):
@@ -161,6 +162,9 @@ def _restore(
                 or not last < sample.sequence <= manifest.sequence_cutoff
             ):
                 raise ValueError("Inconsistent observation session or sequence")
+            retained = tuple(metric.id for metric in sample.metrics)
+            if retention.setdefault(sample.probe_id, retained) != retained:
+                raise ValueError("Metric retention changed during the session")
             last = sample.sequence
             for metric in sample.metrics:
                 units[metric.id] = metric.unit

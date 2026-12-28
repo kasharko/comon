@@ -21,11 +21,58 @@ Connection time = 10 ms
 Total time = 30 ms
 ```
 
+## Validate a recording configuration
+
+The Python API accepts version 1.0 JSON up to 64 KiB. This example
+prints the settings after defaults are applied and starts no measurements.
+
+```sh
+uv run --locked python - <<'PY'
+import json
+from comon.configuration import parse_configuration
+
+config = parse_configuration("""
+{
+  "schema_version": "1.0",
+  "duration_s": 3600,
+  "probes": [{"id": "demo", "retain": ["demo.total"]}]
+}
+""")
+print(json.dumps(config.snapshot(), indent=2))
+print(config.config_hash)
+PY
+```
+
+Each probe ID appears once. Disabled probes and unused targets belonging
+to them are removed before hashing. An empty probe list selects offline
+mode. Omit `retain` to keep all metrics or use `[]` to keep only attempt
+metadata. `ChartPreferences.visible` controls display separately.
+Pass the parsed configuration to `Session` and its `snapshot()` to storage.
+
+The following TCP settings are accepted for configuration only. No TCP
+implementation, DNS lookup or target approval is included at this stage.
+
+```json
+{
+  "schema_version": "1.0",
+  "targets": [{"id": "web", "host": "example.com", "families": [4]}],
+  "probes": [{"id": "tcp", "targets": ["web"], "interval_s": 20,
+              "timeout_ms": 5000, "max_attempts": 1}]
+}
+```
+
+Use at most eight distinct public targets. Hostnames default to both
+families. For IP literals specify only their matching family. TCP accepts
+intervals of at least 5 seconds and timeouts up to 5000 ms. Duration
+defaults to one hour. Provisional limits are 31 days and three attempts
+including the first. The default `recording_limit_bytes` is 1 GiB and
+`daily_traffic_bytes` is 100 MiB. Budget enforcement comes later.
+
 ## Observation model
 
 Each attempt produces one immutable observation identified by its session
 UUID and sequence number (starting at 1). It records the probe ID, outcome,
-last confirmed stage and one value per registered metric, including units.
+last confirmed stage and one value per retained metric, including units.
 Missing values use `None`. A measured zero stays zero.
 
 Session metadata includes the device UUID, synthetic flag, schema and app
@@ -49,7 +96,10 @@ family. Skipped work has no start or measured duration.
 
 `comon.interchange.encode_observation` returns a single JSON string.
 `decode_observation` validates it with Pydantic and restores the immutable
-observation. Schema `1.0` uses UTC timestamps ending in `Z`, explicit
+observation. Schema `1.0` requires all declared metrics. Schema `1.1`
+allows an ordered subset when retention is selective. Omission means
+excluded, while a retained but unavailable value is `null`.
+Both use UTC timestamps ending in `Z`, explicit
 `null` for missing values and a 64 KiB limit per UTF-8 record. Unknown
 versions are rejected. See the [synthetic example](tests/fixtures/observation-v1.json).
 
