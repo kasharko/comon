@@ -1,4 +1,5 @@
 {
+  "probe.resolve": "Hostname lookup",
   "probe.tcp": "Fresh TCP connection",
   "metric.tcp.connect": "TCP connection time",
   "probe.demo": "Synthetic demo (offline)",

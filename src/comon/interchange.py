@@ -14,7 +14,7 @@ from .observations import (
     Observation,
     SessionMetadata,
 )
-from .probes import REGISTRY
+from .probes import recorded_spec
 
 MAX_RECORD_BYTES = 64 * 1024
 _ADAPTER: TypeAdapter[Observation] = TypeAdapter(Observation)
@@ -58,8 +58,8 @@ def _validate(record: Observation) -> None:
         not record.attempted or not record.attempt - 1 <= prior < record.sequence
     ):
         raise ValueError("Invalid retry reference")
-    spec = REGISTRY.get(record.probe_id)
-    if spec is None or spec.version != record.probe_version:
+    spec = recorded_spec(record.probe_id, record.probe_version)
+    if spec is None:
         raise ValueError("Unknown probe or version")
     definitions = spec.metrics
     if record.session.schema_version == SELECTIVE_SCHEMA_VERSION:

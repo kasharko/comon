@@ -31,15 +31,17 @@ class ProbeSpec:
     retention: str
     version: str
     requires_target: bool = False
+    implemented: bool = False
 
 
-REGISTRY = {
+# Keep each published version here when advancing the current registry.
+_V1 = {
     # Configuration metadata only. No TCP adapter is registered for execution.
     "tcp": ProbeSpec(
         id="tcp",
         label_key="probe.tcp",
         metrics=(Metric("tcp.connect", "metric.tcp.connect", "ms", 0, 5000),),
-        prerequisites=(),
+        prerequisites=("resolve",),
         default_interval_s=20,
         minimum_interval_s=5,
         timeout_ms=5000,
@@ -63,9 +65,22 @@ REGISTRY = {
         network_bytes=0,
         storage_bytes=0,
         retention="memory",
+        implemented=True,
         version="1",
     ),
 }
+
+
+REGISTRY = dict(_V1)
+_RECORDED = {(spec.id, spec.version): spec for spec in _V1.values()}
+
+
+def recorded_spec(probe_id: str, version: str) -> ProbeSpec | None:
+    """Read historical metric definitions independently of the active probes."""
+    current = REGISTRY.get(probe_id)
+    if current and current.version == version:
+        return current
+    return _RECORDED.get((probe_id, version))
 
 
 class Probe(Protocol):

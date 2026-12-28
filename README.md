@@ -68,6 +68,46 @@ defaults to one hour. Provisional limits are 31 days and three attempts
 including the first. The default `recording_limit_bytes` is 1 GiB and
 `daily_traffic_bytes` is 100 MiB. Budget enforcement comes later.
 
+## Preview measurement counts
+
+`build_plan` accepts a validated configuration and performs no network I/O.
+The same input always produces the same dependency-first list. Each row
+describes a recurring operation for one target and family, or a local
+operation. `implemented` indicates whether a probe implementation exists.
+It does not grant permission to run it.
+
+```sh
+uv run --locked python - <<'PY'
+import json
+from comon.configuration import parse_configuration
+from comon.planner import build_plan
+
+config = parse_configuration("""
+{
+  "schema_version": "1.0",
+  "duration_s": 3600,
+  "targets": [
+    {"id": "a", "host": "a.example.com", "families": [4]},
+    {"id": "b", "host": "b.example.com", "families": [4]}
+  ],
+  "probes": [{"id": "tcp", "targets": ["a", "b"], "max_attempts": 2}]
+}
+""")
+print(json.dumps(build_plan(config).preview(), indent=2))
+PY
+```
+
+At the default 20-second interval the example requests 360 TCP measurements
+and allows for 360 hostname lookups. The 720 planned operations can reach
+1,440 attempts if each needs one retry. Numeric addresses skip lookup.
+A partial final interval counts once. Per-minute figures are averages over
+the run, not peak rates. Sample counts include one slot per retained metric
+per scheduled measurement before retries, even if its value is unavailable.
+
+Compatible prerequisites with the same probe, target and family are shared.
+Conflicting intervals, deadlines or attempt limits are rejected. Budget
+checks, start times and real TCP connections are outside this preview.
+
 ## Observation model
 
 Each attempt produces one immutable observation identified by its session
