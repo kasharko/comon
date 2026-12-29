@@ -113,6 +113,32 @@ class ImportTests(unittest.TestCase):
                     import_session(self.bundle, destination)
                 self.assertFalse(destination.exists())
 
+    def test_unsupported_platform_rejected_before_staging(self) -> None:
+        with (
+            patch("comon.storage.export.sys", SimpleNamespace(platform="darwin")),
+            patch(
+                "comon.storage.importer.TemporaryDirectory", wraps=TemporaryDirectory
+            ) as staging,
+            self.assertRaisesRegex(NotImplementedError, "Linux or Windows"),
+        ):
+            import_session(self.bundle, self.out)
+        staging.assert_not_called()
+        self.assertEqual(set(self.root.iterdir()), {self.source, self.bundle})
+
+    def test_destination_created_during_import_is_untouched(self) -> None:
+        def compete(line):
+            if not self.out.exists():
+                self.out.mkdir()
+            return decode_observation(line)
+
+        with (
+            patch("comon.storage.importer.decode_observation", side_effect=compete),
+            self.assertRaises(FileExistsError),
+        ):
+            import_session(self.bundle, self.out)
+        self.assertEqual(list(self.out.iterdir()), [])
+        self.assertEqual(set(self.root.iterdir()), {self.source, self.bundle, self.out})
+
     def test_existing_destination(self):
         with self.assertRaises(FileExistsError):
             import_session(self.bundle, self.source)

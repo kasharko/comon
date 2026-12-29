@@ -27,7 +27,7 @@ from ..interchange import (
 from ..observations import SessionMetadata
 from . import RecordingStore
 from ._database import check_space, connection
-from .export import EXCLUSIONS, MAX_EXPORT_BYTES, MAX_RECORDS, _publish
+from .export import EXCLUSIONS, MAX_EXPORT_BYTES, MAX_RECORDS, _publisher
 
 _FILES = {"observations.jsonl", "events.jsonl"}
 _MAX_ID = 2**63 - 1
@@ -226,6 +226,7 @@ def import_session(source: Path, destination: Path) -> UUID:
             raise ValueError("Recording paths must not traverse links")
     if destination.parent.samefile(source):
         raise ValueError("Choose a destination outside the export directory")
+    publish = _publisher()
     manifest = _manifest(source)
     check_space(destination.parent, sum(f.bytes for f in manifest.files.values()))
     with TemporaryDirectory(dir=destination.parent, prefix=".comon-import-") as name:
@@ -234,5 +235,5 @@ def import_session(source: Path, destination: Path) -> UUID:
             if not owner:
                 raise RuntimeError("Import database is busy")
             _restore(source, staged, db, manifest)
-        _publish(staged, destination)
+        publish(staged, destination)
     return manifest.session.session_id

@@ -440,6 +440,10 @@ CoMon never deletes old sessions to make room.
 
 ## Export one private recording
 
+Private export and import support Linux and Windows. Other platforms are
+rejected before staging begins. Both operations require a new destination
+directory and leave it untouched if another process creates it first.
+
 Use a local filesystem for recordings. SQLite write-ahead logging lets the
 writer commit while an export reads a consistent snapshot. Leave the
 `-wal` and `-shm` files alone. A long export can temporarily grow the log.

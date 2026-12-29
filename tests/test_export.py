@@ -149,6 +149,29 @@ class ExportTests(unittest.TestCase):
             export_session(self.source, self.session.device_id, self.out)
         self.assertEqual(list(self.root.iterdir()), [self.source])
 
+    def test_unsupported_platform_rejected_before_staging(self) -> None:
+        with (
+            patch("comon.storage.export.sys", SimpleNamespace(platform="darwin")),
+            patch(
+                "comon.storage.export.TemporaryDirectory", wraps=TemporaryDirectory
+            ) as staging,
+            self.assertRaisesRegex(NotImplementedError, "Linux or Windows"),
+        ):
+            export_session(self.source, self.key, self.out)
+        staging.assert_not_called()
+        self.assertEqual(set(self.root.iterdir()), {self.source})
+
+    def test_windows_uses_rename_for_publication(self) -> None:
+        with (
+            patch("comon.storage.export.sys", SimpleNamespace(platform="win32")),
+            patch.object(Path, "rename", autospec=True) as rename,
+        ):
+            export_session(self.source, self.key, self.out)
+        rename.assert_called_once()
+        staged, destination = rename.call_args.args
+        self.assertEqual(staged.parent, self.root)
+        self.assertEqual(destination, self.out)
+
     def test_existing_destination_is_untouched(self) -> None:
         self.out.mkdir()
         with self.assertRaises(FileExistsError):
