@@ -13,7 +13,7 @@ from comon.configuration import parse_configuration
 from comon.interchange import decode_observation
 from comon.observations import Arm, Connection, Outcome, Session, Stage
 from comon.probes import REGISTRY
-from comon.storage import open_store
+from comon.storage import Suppression, open_store
 from comon.storage._database import _check_private
 from comon.storage.export import export_session
 from comon.storage.importer import import_session
@@ -143,6 +143,128 @@ class StorageTests(unittest.TestCase):
                 self.assertEqual(import_session(root / "bundle", root / "copy"), key)
                 with open_store(root / "copy") as store:
                     self.assertEqual(list(store.observations(key)), [first, second])
+
+    def test_invalid_suppression_rolls_back_batch(self) -> None:
+        event = Suppression(
+            self.session,
+            FakeClock().read().utc,
+            "rate_limit",
+            "demo",
+            "fixture",
+            6,
+            0,
+            retry_of_sequence=1,
+        )
+        with open_store(self.directory) as store:
+            store.create_session(self.session, {})
+            other = replace(self.session, session_id=self.session.device_id)
+            store.create_session(other, {})
+            store.save(replace(self.first, session=other, sequence=99))
+            store.save(self.first)
+            for changes in [
+                {"retry_of_sequence": 99},
+                {"probe_id": "tcp"},
+                {"target_id": "other"},
+                {"family": 4},
+                {"count": True},
+            ]:
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    store.save_batch([replace(event, **changes)])
+            with self.assertRaisesRegex(ValueError, "failed attempt"):
+                store.save_batch([self.retry, replace(event, retry_of_sequence=2)])
+            self.assertEqual(
+                list(store.observations(self.session.session_id)), [self.first]
+            )
+
+    def test_suppression_cannot_omit_a_remote_target_named_like_the_probe(self) -> None:
+        sample = replace(
+            self.first,
+            probe_id="tcp",
+            connection=replace(self.first.connection, target_id="tcp"),
+            metrics=(replace(self.first.metrics[0], id="tcp.connect"),),
+        )
+        event = Suppression(
+            self.session,
+            FakeClock().read().utc,
+            "rate_limit",
+            "tcp",
+            None,
+            6,
+            0,
+            retry_of_sequence=1,
+        )
+        with open_store(self.directory) as store:
+            store.create_session(self.session, {})
+            store.save(sample)
+            with self.assertRaises(ValueError):
+                store.save_batch([event])
+
+    def test_suppressed_retry_requires_failed_attempt(self) -> None:
+        now = FakeClock().read()
+        with open_store(self.directory) as store:
+            store.create_session(self.session, {})
+            for sequence, outcome in enumerate(
+                (Outcome.SUCCESS, Outcome.CANCELLED, Outcome.UNSUPPORTED), start=1
+            ):
+                with self.subTest(outcome=outcome):
+                    store.save(replace(self.first, sequence=sequence, outcome=outcome))
+                    event = Suppression(
+                        self.session,
+                        now.utc,
+                        "rate_limit",
+                        "demo",
+                        "fixture",
+                        6,
+                        0,
+                        retry_of_sequence=sequence,
+                    )
+                    with self.assertRaisesRegex(ValueError, "failed attempt"):
+                        store.save_batch([event])
+
+    def test_suppression_links_and_unlinked_summaries_round_trip(self) -> None:
+        now = FakeClock().read()
+        skipped = replace(
+            self.first,
+            sequence=2,
+            outcome=Outcome.SKIPPED,
+            last_stage=Stage.NONE,
+            connection=Connection("demo", Arm.CONTROL),
+            timing=Timing.capture(now),
+            metrics=tuple(replace(m, value=None) for m in self.first.metrics),
+        )
+        gap = Suppression(
+            self.session, now.utc, "suspend", "demo", None, None, 1000, 3, skipped
+        )
+        retry = Suppression(
+            self.session,
+            now.utc,
+            "rate_limit",
+            "demo",
+            "fixture",
+            6,
+            0,
+            retry_of_sequence=1,
+        )
+        setup = Suppression(
+            self.session, now.utc, "rate_limit", "resolve", "site", 4, 0
+        )
+        overflow = replace(gap, skipped=None, reason="writer_full")
+        with open_store(self.directory) as store:
+            store.create_session(self.session, {})
+            store.save(self.first)
+            with self.assertRaises(ValueError):
+                store.save_batch([replace(gap, target_id="other")])
+            with self.assertRaises(ValueError):
+                store.save_batch([replace(gap, retry_of_sequence=1)])
+            store.save_batch([retry, gap, setup, overflow])
+
+        root = self.directory.parent
+        export_session(self.directory, self.session.session_id, root / "bundle")
+        key = import_session(root / "bundle", root / "copy")
+        export_session(root / "copy", key, root / "again")
+        events = (root / "bundle" / "events.jsonl").read_bytes()
+        self.assertEqual(len(events.splitlines()), 4)
+        self.assertEqual((root / "again" / "events.jsonl").read_bytes(), events)
 
     def test_partial_write_rolls_back(self) -> None:
         with open_store(self.directory) as store:

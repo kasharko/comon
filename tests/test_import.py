@@ -150,6 +150,44 @@ class ImportTests(unittest.TestCase):
             self.rewrite(name, json.dumps({**event, **changes}).encode() + b"\n")
             self.reject()
 
+    def test_rehashed_invalid_suppression_links_are_not_published(self):
+        name = "events.jsonl"
+        event = json.loads((self.bundle / name).read_bytes())
+        event["kind"] = "suppression"
+        details = {
+            "reason": "rate_limit",
+            "probe_id": "demo",
+            "target_id": "fixture",
+            "family": 6,
+            "scheduled_ms": 0,
+            "count": 1,
+            "sequence": None,
+            "retry_of_sequence": 1,
+        }
+        for index, changes in enumerate(
+            [
+                {"retry_of_sequence": 2},  # Gap below the cutoff.
+                {"retry_of_sequence": 99},
+                {"retry_of_sequence": True},
+                {"retry_of_sequence": 2**63},
+                {"sequence": 1, "retry_of_sequence": None},
+                {"sequence": 3},
+                {"probe_id": "tcp"},
+                {"target_id": "other"},
+                {"family": 4},
+                {"count": 0},
+                {"count": True},
+            ]
+        ):
+            with self.subTest(changes=changes):
+                event["details"] = {**details, **changes}
+                self.rewrite(name, json.dumps(event).encode() + b"\n")
+                destination = self.root / f"invalid-{index}"
+                with self.assertRaises(ValueError):
+                    import_session(self.bundle, destination)
+                self.assertFalse(destination.exists())
+        self.assertEqual(set(self.root.iterdir()), {self.source, self.bundle})
+
     def test_missing_extra_and_linked_files(self):
         extra = self.bundle / "recordings.sqlite3"
         extra.touch()

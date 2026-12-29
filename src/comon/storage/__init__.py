@@ -10,6 +10,8 @@ from itertools import groupby
 from pathlib import Path
 from uuid import UUID
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from ..configuration import parse_configuration
 from ..interchange import MAX_RECORD_BYTES, decode_observation, encode_observation
 from ..observations import (
@@ -36,6 +38,19 @@ class Suppression:
     count: int = 1
     skipped: Observation | None = None
     retry_of_sequence: int | None = None
+
+
+class _SuppressionDetails(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+    reason: str = Field(min_length=1)
+    probe_id: str = Field(min_length=1)
+    target_id: str | None = Field(min_length=1)
+    family: int | None
+    scheduled_ms: int = Field(ge=0)
+    count: int = Field(gt=0)
+    sequence: int | None = Field(default=None, gt=0, le=2**63 - 1)
+    retry_of_sequence: int | None = Field(default=None, gt=0, le=2**63 - 1)
 
 
 @contextmanager
@@ -200,16 +215,54 @@ class RecordingStore:
                     self._insert(observation)
             self._check_growth()
 
+    def _validate_suppression(
+        self, session_id: UUID, details: dict[str, object]
+    ) -> None:
+        event = _SuppressionDetails.model_validate(details)
+        if event.family not in (None, 4, 6):
+            raise ValueError("Invalid suppression address family")
+        if event.sequence is not None and event.retry_of_sequence is not None:
+            raise ValueError("Conflicting suppression references")
+        sequence = event.sequence or event.retry_of_sequence
+        if sequence is None:
+            # Setup work and queue overflow summaries can lack individual rows.
+            return
+        row = self._db.execute(
+            """SELECT probe_id, target_id, family, outcome, start_utc FROM attempts
+               WHERE session_id=? AND sequence=?""",
+            (str(session_id), sequence),
+        ).fetchone()
+        # Local probes use the probe ID as their observation target.
+        target = event.target_id
+        if target is None and event.family is None:
+            target = event.probe_id
+        if (
+            row is None
+            or row["probe_id"] != event.probe_id
+            or row["target_id"] != target
+            or row["family"] != event.family
+        ):
+            raise ValueError("Missing or mismatched suppression reference")
+        if event.sequence is not None:
+            if row["outcome"] != Outcome.SKIPPED:
+                raise ValueError("Suppression must reference a skipped observation")
+        elif row["start_utc"] is None or row["outcome"] in (
+            Outcome.SUCCESS,
+            Outcome.CANCELLED,
+            Outcome.UNSUPPORTED,
+        ):
+            raise ValueError("Suppressed retry requires a failed attempt")
+
     def _suppress(self, event: Suppression) -> None:
         key = event.session.session_id
-        if self.session_status(key) != "recording" or event.count < 1:
+        if self.session_status(key) != "recording":
             raise ValueError("Invalid suppression")
         sample = event.skipped
         if sample:
             if sample.session != event.session or sample.outcome != Outcome.SKIPPED:
                 raise ValueError("Expected skipped observation in the same session")
             self._insert(sample)
-        details = {
+        details: dict[str, object] = {
             "reason": event.reason,
             "retry_of_sequence": event.retry_of_sequence,
             "probe_id": event.probe_id,
@@ -219,6 +272,7 @@ class RecordingStore:
             "count": event.count,
             "sequence": sample.sequence if sample else None,
         }
+        self._validate_suppression(key, details)
         self._db.execute(
             "INSERT INTO events(session_id, occurred_utc, kind, details_json) VALUES (?,?,?,?)",
             (

@@ -185,6 +185,10 @@ def _restore(
                 ):
                     raise ValueError("Inconsistent event session or ID")
                 last = event.event_id
+                if event.kind == "suppression":
+                    store._validate_suppression(
+                        manifest.session.session_id, event.details
+                    )
                 db.execute(
                     "INSERT INTO events VALUES (?,?,?,?,?)",
                     (

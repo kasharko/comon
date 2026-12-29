@@ -358,6 +358,13 @@ commits the skipped row and its `suppression` event together. A long gap
 uses one row and a count. Skipped setup work and suppressed retries use
 events alone. Exported events appear in `events.jsonl`.
 
+Local writes and imports check each suppression's positive count and allow
+at most one link. A `sequence` must identify a skipped row. A
+`retry_of_sequence` must identify a failed attempt. Both links must match
+the session, probe, target and address family. Setup events and queue overflow
+summaries can omit both links. Other event kinds retain their details under
+the existing event format checks.
+
 The writer accepts up to 256 pending items by default, including the batch
 being written. An available writer starts a batch at 32 items or once the
 oldest item has waited 250 ms. SQLite attempts a WAL checkpoint after 128
