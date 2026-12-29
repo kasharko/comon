@@ -116,6 +116,7 @@ class RecordingWriter:
         try:
             await asyncio.to_thread(self._ready.wait)
         except asyncio.CancelledError:
+            self._interrupted = True
             await self._stop()
             raise
         if self._error is not None:

@@ -202,6 +202,20 @@ class WriterTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             writer.submit(self.sample)
 
+        def check_cancelled_session():
+            # Opening the store would recover unfinished sessions before inspection.
+            with closing(sqlite3.connect(self.directory / "recordings.sqlite3")) as db:
+                row = db.execute(
+                    "SELECT status FROM sessions WHERE session_id=?",
+                    (str(self.session.session_id),),
+                ).fetchone()
+                self.assertEqual(row, ("interrupted",))
+                self.assertEqual(
+                    db.execute("SELECT COUNT(*) FROM attempts").fetchone(), (0,)
+                )
+
+        await asyncio.to_thread(check_cancelled_session)
+
     async def test_only_one_background_writer_owns_database(self) -> None:
         other = replace(self.session, session_id=self.session.device_id)
         async with RecordingWriter(self.directory, self.session, {}):
