@@ -9,7 +9,7 @@ from pathlib import Path
 from time import monotonic_ns
 
 from .budgets import DiskSpace, estimate_resources, measure_recording_disks
-from .configuration import RecordingConfig, parse_configuration
+from .configuration import ExecutionMetadata, RecordingConfig, parse_configuration
 from .observations import (
     Arm,
     Connection,
@@ -287,6 +287,7 @@ async def run_recording(
     if execute is None and any(p.id != "demo" for p in config.probes):
         raise ValueError("A synthetic executor is required for remote operations")
     controls = validate_control_targets(config, control_targets)
+    execution = ExecutionMetadata(schema_version="1.0", control_targets=tuple(controls))
 
     def prepare() -> tuple[DiskSpace, Session]:
         prepare_directory(directory)
@@ -313,7 +314,10 @@ async def run_recording(
 
     disk, session = await asyncio.to_thread(prepare)
     async with RecordingWriter(
-        directory, session.metadata, config.snapshot()
+        directory,
+        session.metadata,
+        config.snapshot(),
+        execution=(clock().utc, execution),
     ) as writer:
         scheduler = Scheduler(config, clock, disk=disk, control_targets=controls)
         recording = _Recording(

@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from uuid import UUID
 
-from comon.configuration import parse_configuration
+from comon.configuration import ExecutionMetadata, parse_configuration
 from comon.interchange import decode_observation
 from comon.observations import Arm, Connection, Outcome, Session, Stage
 from comon.probes import REGISTRY
@@ -265,6 +265,34 @@ class StorageTests(unittest.TestCase):
         events = (root / "bundle" / "events.jsonl").read_bytes()
         self.assertEqual(len(events.splitlines()), 4)
         self.assertEqual((root / "again" / "events.jsonl").read_bytes(), events)
+
+    def test_execution_metadata_is_atomic_and_validated(self) -> None:
+        config = parse_configuration('{"schema_version":"1.0","probes":[]}')
+        session = Session(self.session.device_id, config, synthetic=True)
+        now = FakeClock().read().utc
+        empty = ExecutionMetadata(schema_version="1.0", control_targets=())
+        invalid = ExecutionMetadata(schema_version="1.0", control_targets=("unknown",))
+        with open_store(self.directory) as store:
+            for execution in [
+                (now, invalid),
+                (now.replace(tzinfo=None), empty),
+                (now, empty.model_copy(update={"schema_version": "2.0"})),
+            ]:
+                with self.assertRaises(ValueError):
+                    store.create_session(
+                        session.metadata, config.snapshot(), execution=execution
+                    )
+            with closing(sqlite3.connect(self.path)) as db:
+                db.execute("""CREATE TRIGGER reject_policy BEFORE INSERT ON events
+                    WHEN NEW.kind='execution_metadata' BEGIN SELECT RAISE(ABORT,'policy'); END""")
+            with self.assertRaises(sqlite3.IntegrityError):
+                store.create_session(
+                    session.metadata, config.snapshot(), execution=(now, empty)
+                )
+            with self.assertRaises(KeyError):
+                store.execution_metadata(session.metadata.session_id)
+            with self.assertRaises(KeyError):
+                store.configuration(session.metadata.session_id)
 
     def test_partial_write_rolls_back(self) -> None:
         with open_store(self.directory) as store:

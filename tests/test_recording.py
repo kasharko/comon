@@ -7,6 +7,7 @@ from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
+from uuid import UUID
 
 from comon.budgets import DiskSpace, estimate_resources, preview_recording
 from comon.configuration import parse_configuration
@@ -15,6 +16,7 @@ from comon.recording import run_recording
 from comon.storage import RecordingStore, open_store
 from comon.storage._database import prepare_directory
 from comon.storage.export import export_session
+from comon.storage.importer import import_session
 from comon.storage.writer import RecordingWriter
 from comon.timing import FakeClock, Quality
 
@@ -59,10 +61,16 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
     def events(self, report):
         destination = self.directory.parent / "export"
         export_session(self.directory, report.session.session_id, destination)
-        return [
+        policy, *events = [
             json.loads(line)
             for line in (destination / "events.jsonl").read_text().splitlines()
         ]
+        self.assertEqual(policy["kind"], "execution_metadata")
+        self.assertEqual(
+            policy["details"], {"schema_version": "1.0", "control_targets": []}
+        )
+        self.assertEqual(len(events), report.stats.events)
+        return events
 
     async def test_real_writer_snapshot_retention_and_regular_schedule(self):
         settings = config(3, retain=["demo.total"])
@@ -497,6 +505,56 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         (row,) = self.read(report)
         self.assertEqual(row.outcome, Outcome.SUCCESS)
         self.assertEqual(row.timing.scheduled_utc.microsecond, 500000)
+        with open_store(self.directory) as store:
+            metadata = store.execution_metadata(report.session.session_id)
+            self.assertEqual(metadata.control_targets, ("site",))
+
+    async def test_control_metadata_is_sorted_private_and_survives_interruption(self):
+        settings = self.remote(
+            targets=[
+                {"id": name, "host": f"{name}.example.com", "families": [4]}
+                for name in ("alpha", "beta")
+            ],
+            probes=[{"id": "tcp", "targets": ["alpha", "beta"]}],
+        )
+        started = asyncio.Event()
+
+        async def execute(work, result):
+            started.set()
+            await asyncio.Event().wait()
+
+        task = asyncio.create_task(
+            run_recording(
+                self.directory,
+                settings,
+                execute=execute,
+                control_targets=["beta", "alpha", "beta"],
+            )
+        )
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+        finally:
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        with closing(sqlite3.connect(self.directory / "recordings.sqlite3")) as db:
+            ((session_id, status),) = db.execute(
+                "SELECT session_id, status FROM sessions"
+            )
+        self.assertEqual(status, "interrupted")
+        key = UUID(session_id)
+        bundle = self.directory.parent / "bundle"
+        export_session(self.directory, key, bundle)
+        for path in bundle.iterdir():
+            self.assertNotIn(b"example.com", path.read_bytes())
+        copy = self.directory.parent / "copy"
+        import_session(bundle, copy)
+        with open_store(copy) as store:
+            self.assertEqual(
+                store.execution_metadata(key).control_targets, ("alpha", "beta")
+            )
+            with self.assertRaises(KeyError):
+                store.configuration(key)
 
     def remote(self, **kw):
         return parse_configuration(
@@ -695,7 +753,9 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(RecordingStore, "save_batch", delayed),
                 patch(
                     "comon.recording.RecordingWriter",
-                    side_effect=lambda *args: RecordingWriter(*args, capacity=1),
+                    side_effect=lambda *args, **kwargs: RecordingWriter(
+                        *args, **kwargs, capacity=1
+                    ),
                 ),
             ):
                 report = await run_recording(

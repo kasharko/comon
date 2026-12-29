@@ -51,6 +51,7 @@ _EVENT_ALLOWANCE = 512
 _DB_EVENT = 256
 _LOG_FIXED = 64 * 1024
 _MANIFEST = 64 * 1024
+_EXECUTION_EVENT = 1024  # One envelope and up to eight 63-character IDs.
 _WAL_BASE = 4 * _MIB + 32 * 1024
 _WAL_WINDOW_S = 60
 _WAL_PER_WRITE = 64 * 1024
@@ -61,6 +62,7 @@ class Estimate:
     traffic_bytes: int
     daily_traffic_bytes: int
     observation_records: int
+    event_records: int
     payload_bytes: int
     index_bytes: int
     database_bytes: int
@@ -121,6 +123,7 @@ def _estimate(plan: MeasurementPlan, duration: int, *, conservative: bool) -> Es
     database = allowance(_DB_FIXED + payload + indexes + events * _DB_EVENT)
     export = allowance(
         _MANIFEST
+        + _EXECUTION_EVENT
         + rows * _JSON_ROW
         + metrics * _JSON_METRIC
         + events * _EVENT_ALLOWANCE
@@ -130,6 +133,7 @@ def _estimate(plan: MeasurementPlan, duration: int, *, conservative: bool) -> Es
         traffic_bytes=traffic,
         daily_traffic_bytes=daily,
         observation_records=rows,
+        event_records=events + 1,
         payload_bytes=payload,
         index_bytes=indexes,
         database_bytes=database,
@@ -154,7 +158,7 @@ def estimate_resources(
             reasons.append("recording_limit")
         if estimate.export_bytes > MAX_EXPORT_BYTES:
             reasons.append("export_size")
-        if estimate.observation_records > MAX_RECORDS:
+        if max(estimate.observation_records, estimate.event_records) > MAX_RECORDS:
             reasons.append("export_records")
         required = estimate.peak_bytes
         if export_disk is not None:
@@ -235,6 +239,7 @@ def preview_recording(
             "database_event_bytes_per_attempt": _DB_EVENT,
             "event_bytes_per_attempt": _EVENT_ALLOWANCE,
             "manifest_bytes": _MANIFEST,
+            "execution_event_bytes": _EXECUTION_EVENT,
             "export_headroom_bytes": EXPORT_CHUNK_BYTES,
             "log_bytes": _LOG_FIXED,
             "wal_base_bytes": _WAL_BASE,

@@ -191,6 +191,14 @@ each selected IP allows two active operations and one start every two seconds.
 Two names resolving to the same IP therefore share its limits. Supply synthetic
 addresses to `finish()` for lookup operations.
 
+Two runs with the same configuration hash can reserve capacity for different
+targets. To compare their scheduling policies, call
+`store.execution_metadata(session_id)` on the local or imported recording.
+`None` means the policy is unknown. Otherwise, `metadata.control_targets`
+is a sorted tuple of unique target IDs. An empty tuple means no slot was
+reserved. The selection leaves the configuration hash and experiment arms
+unchanged.
+
 Each start reserves estimated traffic and database space, leaving room for
 logs and the WAL. Reported traffic above the estimate reduces the remaining
 24-hour allowance.
@@ -384,7 +392,8 @@ can delay a checkpoint.
 A full queue drops the newest sample and increments `dropped`. The writer
 groups overflow notices by operation and reason for saving at shutdown.
 `committed` counts observations, including skipped rows. `events` counts
-saved event records separately.
+suppression events saved by the writer, including overflow summaries.
+The session creation transaction saves execution metadata separately.
 An abrupt exit can lose uncommitted batches and these summaries.
 
 While the queue is busy, the target is one completed commit per second.
@@ -399,7 +408,9 @@ and marks the session interrupted. SQLite failures wake the recording and
 propagate to the caller. The writer rolls back a batch if SQLite page growth
 exceeds the recording limit. WAL space is budgeted separately. Estimates
 allow 256 database bytes and 512 export bytes per possible suppression event
-before the storage margin, including setup operations.
+before the storage margin, including setup operations. The preview also
+allows 1 KiB for one execution metadata event per export before the margin.
+`event_records` includes this event and potential suppressions.
 
 ## Recovery and database upgrades
 
@@ -454,6 +465,12 @@ uv run --locked python -m json.tool build-codex/export/manifest.json
   and the record count, byte count and SHA-256 digest of each data file.
 - `observations.jsonl` contains one observation per line in sequence order.
 - `events.jsonl` contains recorded events in ID order and can be empty.
+
+New sessions created by `run_recording` include one `execution_metadata`
+event with schema version `1.0` and the selected control IDs. The private
+copy includes those IDs even if no measurement reached the target. Import
+rejects duplicate metadata events, unknown metadata versions and invalid
+or duplicate IDs. Older bundles without this event remain readable.
 
 All three files reflect the same snapshot. Later commits stay in SQLite.
 The export omits raw settings, markers, capabilities and uncommitted work.

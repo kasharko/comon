@@ -5,14 +5,14 @@ import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager, suppress
 from dataclasses import asdict, dataclass, fields
-from datetime import datetime
+from datetime import datetime, timedelta
 from itertools import groupby
 from pathlib import Path
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..configuration import parse_configuration
+from ..configuration import ExecutionMetadata, parse_configuration
 from ..interchange import MAX_RECORD_BYTES, decode_observation, encode_observation
 from ..observations import (
     Connection,
@@ -125,12 +125,17 @@ class RecordingStore:
         return str(row[0])
 
     def create_session(
-        self, metadata: SessionMetadata, config: dict[str, object]
+        self,
+        metadata: SessionMetadata,
+        config: dict[str, object],
+        *,
+        execution: tuple[datetime, ExecutionMetadata] | None = None,
     ) -> None:
         if configuration_hash(config) != metadata.config_hash:
             raise ValueError("Configuration differs from session settings")
         settings = json.dumps(config, allow_nan=False)
         # Only versioned local sessions have a retention policy in their snapshot.
+        recording = None
         retention = None
         if "schema_version" in config:
             recording = parse_configuration(settings)
@@ -142,13 +147,34 @@ class RecordingStore:
                 )
                 for probe in recording.probes
             }
-        self._before_write(len(settings))
+        event = None
+        if execution is not None:
+            occurred, policy = execution
+            policy = ExecutionMetadata.model_validate(policy)
+            if occurred.utcoffset() != timedelta(0):
+                raise ValueError("Execution metadata requires UTC")
+            if recording is None or not set(policy.control_targets).issubset(
+                target.id for target in recording.targets
+            ):
+                raise ValueError("Invalid execution control targets")
+            event = (
+                str(metadata.session_id),
+                occurred.isoformat().replace("+00:00", "Z"),
+                policy.model_dump_json(),
+            )
+        self._before_write(len(settings) + (sum(map(len, event)) if event else 0))
         with self._db:
             self._insert_session(metadata)
             self._db.execute(
                 "INSERT INTO configuration_snapshots VALUES (?,?)",
                 (str(metadata.session_id), settings),
             )
+            if event is not None:
+                self._db.execute(
+                    """INSERT INTO events(session_id, occurred_utc, kind, details_json)
+                       VALUES (?, ?, 'execution_metadata', ?)""",
+                    event,
+                )
 
             self._check_growth()
         if retention is not None:
@@ -161,6 +187,16 @@ class RecordingStore:
                 VALUES (:session_id,:device_id,:config_hash,:synthetic,:os_version,:preset_version,:schema_version,:app_version,'recording')""",
             _session_row(metadata),
         )
+
+    def execution_metadata(self, session_id: UUID) -> ExecutionMetadata | None:
+        """Return None if the session predates recorded scheduling policy."""
+        self.session_status(session_id)
+        row = self._db.execute(
+            """SELECT details_json FROM events
+               WHERE session_id=? AND kind='execution_metadata' LIMIT 1""",
+            (str(session_id),),
+        ).fetchone()
+        return None if row is None else ExecutionMetadata.model_validate_json(row[0])
 
     def configuration(self, session_id: UUID) -> dict[str, object]:
         row = self._db.execute(

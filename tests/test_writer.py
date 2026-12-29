@@ -182,11 +182,11 @@ class WriterTests(unittest.IsolatedAsyncioTestCase):
         release = threading.Event()
         create = RecordingStore.create_session
 
-        def delayed(store, metadata, config):
+        def delayed(store, metadata, config, **kwargs):
             started.set()
             if not release.wait(5):
                 raise TimeoutError("Startup barrier timed out")
-            create(store, metadata, config)
+            create(store, metadata, config, **kwargs)
 
         writer = RecordingWriter(self.directory, self.session, {})
         with patch.object(RecordingStore, "create_session", delayed):

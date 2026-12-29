@@ -159,6 +159,19 @@ class RecordingConfig(_Frozen):
         return configuration_hash(self.snapshot())
 
 
+class ExecutionMetadata(_Frozen):
+    """Effective scheduling policy, independent of the configuration hash."""
+
+    model_config = ConfigDict(revalidate_instances="always")
+    schema_version: Literal["1.0"]
+    control_targets: tuple[_Id, ...] = Field(max_length=8)
+
+    @field_validator("control_targets")
+    @classmethod
+    def _controls(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return _unique(values)
+
+
 class ChartPreferences(_Frozen):
     visible: tuple[str, ...] = ()
 

@@ -146,6 +146,17 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(result.conservative.payload_bytes, 0)
         self.assertEqual(result.plan.max_attempts, 0)
 
+    def test_execution_metadata_counts_toward_export_budget(self):
+        settings = config(duration_s=1)
+        with patch("comon.budgets.MAX_RECORDS", 1):
+            estimate = estimate_resources(settings, DISK)
+            self.assertEqual(estimate.violations, ("export_records",))
+        preview = preview_recording(config([]), Path("."))
+        self.assertGreaterEqual(
+            preview["scheduled"]["export_bytes"],
+            preview["assumptions"]["manifest_bytes"] + 1024,
+        )
+
     def test_preview_identifies_sources_and_is_serializable(self):
         with (
             patch("socket.getaddrinfo", side_effect=AssertionError),

@@ -72,6 +72,47 @@ class ImportTests(unittest.TestCase):
         for file in self.bundle.iterdir():
             self.assertEqual(file.read_bytes(), (copy / file.name).read_bytes())
 
+    def test_legacy_execution_metadata_is_unknown(self):
+        import_session(self.bundle, self.out)
+        for directory in (self.source, self.out):
+            with open_store(directory) as store:
+                self.assertIsNone(store.execution_metadata(self.key))
+
+    def test_reject_invalid_execution_metadata(self):
+        name = "events.jsonl"
+        event = json.loads((self.bundle / name).read_bytes())
+        event["kind"] = "execution_metadata"
+        valid = {"schema_version": "1.0", "control_targets": ["site"]}
+        invalid = [
+            {},
+            {"schema_version": "1.0"},
+            {**valid, "schema_version": "2.0"},
+            {**valid, "host": "a.example.com"},
+            *[
+                {**valid, "control_targets": value}
+                for value in (
+                    "site",
+                    None,
+                    [True],
+                    ["site", "site"],
+                    ["a.example.com"],
+                    ["a" * 64],
+                    [f"t{i}" for i in range(9)],
+                )
+            ],
+        ]
+        for index, details in enumerate([*invalid, valid]):
+            with self.subTest(details=details):
+                event["details"] = details
+                raw = json.dumps(event).encode() + b"\n"
+                if details == valid:
+                    raw += json.dumps({**event, "event_id": 8}).encode() + b"\n"
+                self.rewrite(name, raw)
+                destination = self.root / f"invalid-{index}"
+                with self.assertRaises(ValueError):
+                    import_session(self.bundle, destination)
+                self.assertFalse(destination.exists())
+
     def test_existing_destination(self):
         with self.assertRaises(FileExistsError):
             import_session(self.bundle, self.source)

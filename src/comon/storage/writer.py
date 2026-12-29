@@ -4,6 +4,7 @@ import asyncio
 from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from datetime import datetime
 from math import ceil
 from pathlib import Path
 from threading import Condition, Event, Thread
@@ -11,6 +12,7 @@ from time import monotonic
 from types import TracebackType
 from typing import Self
 
+from ..configuration import ExecutionMetadata
 from ..observations import Observation, SessionMetadata
 from . import Suppression, open_store
 
@@ -37,6 +39,7 @@ class RecordingWriter:
         metadata: SessionMetadata,
         config: dict[str, object],
         *,
+        execution: tuple[datetime, ExecutionMetadata] | None = None,
         capacity: int = 256,
         batch_size: int = 32,
     ) -> None:
@@ -46,6 +49,7 @@ class RecordingWriter:
         self._directory = directory
         self._metadata = metadata
         self._config = deepcopy(config)
+        self._execution = execution
         self._capacity = capacity
         self._batch_size = min(batch_size, capacity)
         self._queue: deque[tuple[float, Observation | Suppression]] = deque()
@@ -165,7 +169,9 @@ class RecordingWriter:
                 limit = self._config.get("recording_limit_bytes")
                 if isinstance(limit, int):
                     store.limit_growth(limit)
-                store.create_session(self._metadata, self._config)
+                store.create_session(
+                    self._metadata, self._config, execution=self._execution
+                )
                 self._ready.set()
                 last_commit = 0.0
                 while queued := self._next_batch():

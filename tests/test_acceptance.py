@@ -143,6 +143,60 @@ class DayTests(unittest.TestCase):
 
 
 class RecordingDayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_control_policy_survives_contention_and_transfer(self):
+        settings = plan(8, 8).model_copy(update={"duration_s": 3})
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            directory = root / "source"
+            for index, (selection, fourth) in enumerate([([], "t3"), (["t7"], "t7")]):
+                clock = FakeClock()
+                starts = []
+
+                async def execute(work, result, starts=starts):
+                    starts.append(work.operation.target_id)
+                    await asyncio.Event().wait()
+
+                async def sleep(ms, clock=clock):
+                    clock.advance(ms)
+
+                report = await run_recording(
+                    directory,
+                    settings,
+                    execute=execute,
+                    clock=clock.read,
+                    sleep_ms=sleep,
+                    control_targets=selection,
+                )
+                self.assertEqual(starts, ["t0", "t1", "t2", fourth])
+                self.assertEqual(report.session.config_hash, settings.config_hash)
+                key = report.session.session_id
+                bundle = root / f"bundle-{index}"
+                copy = root / f"copy-{index}"
+                export_session(directory, key, bundle)
+                events = [
+                    json.loads(line)
+                    for line in (bundle / "events.jsonl").read_bytes().splitlines()
+                ]
+                self.assertEqual(events[0]["kind"], "execution_metadata")
+                self.assertEqual(
+                    events[0]["details"],
+                    {"schema_version": "1.0", "control_targets": selection},
+                )
+                self.assertEqual(len(events), report.stats.events + 1)
+                self.assertEqual(import_session(bundle, copy), key)
+                for source in (directory, copy):
+                    with open_store(source) as store:
+                        self.assertEqual(
+                            store.execution_metadata(key).control_targets,
+                            tuple(selection),
+                        )
+                again = root / f"again-{index}"
+                export_session(copy, key, again)
+                self.assertEqual(
+                    (again / "events.jsonl").read_bytes(),
+                    (bundle / "events.jsonl").read_bytes(),
+                )
+
     async def test_timeout_day_round_trip(self):
         clock = FakeClock()
         settings = plan(4, 3600, retry=True, local=True)
