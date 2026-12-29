@@ -180,7 +180,16 @@ addresses to `finish()` for lookup operations.
 
 Each start reserves estimated traffic and database space, leaving room for
 logs and the WAL. Reported traffic above the estimate reduces the remaining
-24-hour allowance. Pass updated disk readings to `advance(disk=...)`.
+24-hour allowance.
+
+The initial disk reading precedes database setup. Pass a fresh reading to
+`advance(disk=...)` when it reflects setup and writes for finished attempts.
+The scheduler still reserves space for active attempts, including those
+awaiting cleanup, and for every new start until the next reading. If writes
+are queued, wait for them to reach disk before refreshing. The recording
+limit always counts estimated growth over the entire run. The built-in
+recorder uses the initial reading and SQLite checks actual space before writes.
+
 A missed wake by more than 250 ms drops stale work. Reported sleep counts
 toward the run duration and cancels outstanding work. The next measurement
 keeps its original schedule.

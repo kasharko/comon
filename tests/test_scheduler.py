@@ -2,7 +2,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from comon.budgets import DiskSpace, estimate_resources
+from comon.budgets import DiskSpace, attempt_cost, estimate_resources
 from comon.configuration import parse_configuration
 from comon.scheduler import Scheduler
 from comon.timing import FakeClock
@@ -204,6 +204,78 @@ class SchedulerTests(unittest.TestCase):
         step = scheduler.advance(disk=DiskSpace(10**10, 1))
         self.assertEqual(step.skipped[0].reason, "disk")
         self.assertEqual(scheduler.estimated_traffic_bytes, 0)
+
+    def test_disk_refresh_does_not_charge_recorded_growth_twice(self):
+        config = settings(0, local=True, duration=10000)
+        estimate = estimate_resources(config, DISK).conservative
+        free = DISK.reserve + estimate.wal_bytes + estimate.log_bytes
+        disk = DiskSpace(DISK.total, free + estimate.database_bytes + 1)
+        for period in (None, 1, 137):
+            with self.subTest(refresh_period=period):
+                clock = FakeClock()
+                scheduler = Scheduler(config, clock.read, disk=disk)
+                for index in range(config.duration_s):
+                    reading = None
+                    if period and index % period == 0:
+                        # Model all previous reservations as physically allocated.
+                        reading = DiskSpace(
+                            disk.total, disk.free - scheduler.reserved_database_bytes
+                        )
+                    step = scheduler.advance(disk=reading)
+                    self.assertFalse(step.skipped, f"Unexpected skip at {index}")
+                    (work,) = step.starts
+                    scheduler.finish(work.id)
+                    clock.advance(1000)
+                self.assertEqual(
+                    scheduler.reserved_database_bytes, estimate.database_bytes
+                )
+
+    def test_disk_refresh_keeps_active_reservations_under_external_pressure(self):
+        config = settings(2)
+        estimate = estimate_resources(config, DISK).conservative
+        scheduler = self.make(config)
+        (first,) = scheduler.advance().starts
+        _, cost = attempt_cost(first.operation)
+        reserved = scheduler.reserved_database_bytes
+        self.clock.advance(100)
+        # Two attempts would leave exactly the protected reserve.
+        free = DISK.reserve + estimate.wal_bytes + estimate.log_bytes + 2 * cost
+        step = scheduler.advance(disk=DiskSpace(DISK.total, free))
+        self.assertFalse(step.starts)
+        self.assertEqual([skip.reason for skip in step.skipped], ["disk"])
+        self.assertEqual(scheduler.reserved_database_bytes, reserved)
+        self.assertEqual(scheduler.in_flight, 1)
+        self.assertEqual(scheduler.estimated_traffic_bytes, 1024)
+
+    def test_disk_refresh_reserves_new_growth_until_next_reading(self):
+        config = settings(0, local=True)
+        preview = estimate_resources(config, DISK)
+        estimate = preview.conservative
+        _, cost = attempt_cost(preview.plan.operations[0])
+        scheduler = self.make(config)
+        (first,) = scheduler.advance().starts
+        scheduler.finish(first.id)
+        self.clock.advance(1000)
+        # A fresh reading leaves room for just one further attempt.
+        free = DISK.reserve + estimate.wal_bytes + estimate.log_bytes + cost + 1
+        step = scheduler.advance(disk=DiskSpace(DISK.total, free))
+        self.assertFalse(step.skipped)
+        (second,) = step.starts
+        scheduler.finish(second.id)
+        self.clock.advance(1000)
+        self.assertEqual([s.reason for s in scheduler.advance().skipped], ["disk"])
+
+    def test_disk_refresh_keeps_lifetime_recording_limit(self):
+        limit = estimate_resources(
+            settings(duration=5), DISK
+        ).conservative.database_bytes
+        scheduler = self.make(settings(recording_limit_bytes=limit))
+        (first,) = scheduler.advance().starts
+        scheduler.finish(first.id)
+        self.clock.advance(5000)
+        step = scheduler.advance(disk=DISK)
+        self.assertEqual([skip.reason for skip in step.skipped], ["recording_limit"])
+        self.assertEqual(scheduler.reserved_database_bytes, limit)
 
     def test_retry_uses_both_limiters_and_budget(self):
         scheduler = self.make(settings(attempts=2))

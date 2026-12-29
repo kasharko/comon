@@ -152,6 +152,7 @@ class Scheduler:
         self.estimated_traffic_bytes = 0
         self.observed_traffic_bytes = 0
         self.reserved_database_bytes = INITIAL_DATABASE_BYTES
+        self._pending_disk_bytes = INITIAL_DATABASE_BYTES
 
     @property
     def in_flight(self) -> int:
@@ -269,9 +270,11 @@ class Scheduler:
         total = self.reserved_database_bytes + storage
         if total > self._config.recording_limit_bytes:
             return "recording_limit"
-        if self._disk.free - total - self._workspace <= self._disk.reserve:
+        pending = self._pending_disk_bytes + storage
+        if self._disk.free - pending - self._workspace <= self._disk.reserve:
             return "disk"
         self.reserved_database_bytes = total
+        self._pending_disk_bytes = pending
         if traffic:
             self._charges.append((now, traffic, 0))
             self.estimated_traffic_bytes += traffic
@@ -304,6 +307,7 @@ class Scheduler:
         )
 
     def advance(self, *, disk: DiskSpace | None = None) -> Decision:
+        """A fresh disk reading accounts for setup and completed writes."""
         if self._stopped:
             return Decision((), (), (), None)
         reading = self._clock()
@@ -318,6 +322,11 @@ class Scheduler:
             self._resume_ms = now
         if disk is not None:
             self._disk = disk
+            # Keep in-flight reservations, including work awaiting cancellation
+            # cleanup. The lifetime recording limit remains cumulative.
+            self._pending_disk_bytes = sum(
+                attempt_cost(work.operation)[1] for work, _ in self._active.values()
+            )
         self._tokens = min(
             1000 if slept else 2000, self._tokens + now - self._last_refill
         )
