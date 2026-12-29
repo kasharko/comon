@@ -23,6 +23,7 @@ class Dispatch:
     deadline_ms: int
     attempt: int
     address: str | None
+    anchor: Reading
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,7 @@ class Skipped:
     operation: PlannedOperation
     scheduled_ms: int
     reason: str
+    anchor: Reading
     count: int = 1
 
 
@@ -45,6 +47,7 @@ class Decision:
 class _Slot:
     op: PlannedOperation
     due: int
+    anchor: Reading
     last_id: int = 0
     starts: int = 0
     pending: int | None = None
@@ -56,7 +59,7 @@ class _Slot:
 
     def skip(self, reason: str) -> Skipped:
         assert self.pending is not None
-        result = Skipped(self.op, self.pending, reason)
+        result = Skipped(self.op, self.pending, reason, self.anchor)
         self.pending = None
         self.failure = reason
         return result
@@ -130,7 +133,7 @@ class Scheduler:
                 phase = groups.setdefault(
                     (op.target_id, op.family), len(groups) * spacing
                 )
-            self._slots.append(_Slot(op, phase))
+            self._slots.append(_Slot(op, phase, self._origin))
         self._lookups = {
             (slot.op.target_id, slot.op.family): slot
             for slot in self._slots
@@ -208,6 +211,7 @@ class Scheduler:
         if retry and work.attempt < slot.op.attempts_per_start:
             slot.attempt += 1
             slot.pending = work.scheduled_ms
+            slot.anchor = work.anchor
             return True
         if cancelled:
             slot.failure = "dependency_timeout"
@@ -237,12 +241,17 @@ class Scheduler:
             missed = (cutoff - slot.due) // interval + 1
             skips.append(
                 Skipped(
-                    slot.op, slot.due, "suspend" if slept else "missed_deadline", missed
+                    slot.op,
+                    slot.due,
+                    "suspend" if slept else "missed_deadline",
+                    self._previous,
+                    missed,
                 )
             )
             slot.due += interval * missed
         if slot.due <= now and slot.due < self._end:
             slot.pending = slot.due
+            slot.anchor = self._previous
             slot.due += interval
             slot.attempt = 1
             slot.failure = None
@@ -305,7 +314,6 @@ class Scheduler:
             raise ValueError("Clock counters cannot go backwards")
         now = self.elapsed(reading)
         slept = reading.suspended_ms > self._previous.suspended_ms
-        self._previous = reading
         if slept:
             self._resume_ms = now
         if disk is not None:
@@ -322,6 +330,8 @@ class Scheduler:
 
         starts = []
         skips: list[Skipped] = []
+        # Project newly due times from the last reading before this wake.
+        # A jump during the wait must not rewrite the scheduled UTC.
         for slot in self._slots:
             if (
                 not slept
@@ -330,6 +340,7 @@ class Scheduler:
             ):
                 skips.append(slot.skip("missed_deadline"))
             self._release(slot, now, slept, skips)
+        self._previous = reading
         if now >= self._end:
             return Decision((), self.cancel(), tuple(skips), None)
         wake = min([self._end] + [s.due for s in self._slots])
@@ -405,7 +416,14 @@ class Scheduler:
             slot.starts += 1
             deadline = min(now + op.timeout_ms, self._end)
             work = Dispatch(
-                self._serial, op, pending, now, deadline, slot.attempt, address
+                self._serial,
+                op,
+                pending,
+                now,
+                deadline,
+                slot.attempt,
+                address,
+                slot.anchor,
             )
             self._active[work.id] = (work, slot)
             starts.append(work)

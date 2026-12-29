@@ -232,6 +232,13 @@ flags a possible clock jump. Synchronization defaults to unknown. Idle time
 is unknown across sleep or without a previous finish for the target and
 family. Skipped work has no start or measured duration.
 
+The recorder projects each scheduled UTC from the scheduler reading before
+the release, using elapsed milliseconds. Waiting for a lookup or retry keeps
+that original reference. Later releases use updated clock readings. For a
+group of missed releases, the skipped row estimates the first due time and
+the suppression event reports the count. A clock-jump flag indicates a
+discrepancy across the gap. Its exact position within the gap is unknown.
+
 ## Portable observations
 
 `comon.interchange.encode_observation` returns a single JSON string.

@@ -26,7 +26,7 @@ from .scheduler import Dispatch, Scheduler, Skipped
 from .storage import Suppression
 from .storage._database import prepare_directory
 from .storage.writer import RecordingWriter, WriterStats
-from .timing import Quality, Reading, Timing
+from .timing import Reading, Timing
 
 type Execute = Callable[[Dispatch, ProbeResult], Coroutine[object, object, None]]
 type Sleep = Callable[[int], Coroutine[object, object, None]]
@@ -96,17 +96,14 @@ class _Recording:
         if parent is None:
             parent = self.waiting_parents.pop((op, skip.scheduled_ms), None)
         if op.requested and not parent and skip.reason != "writer_full":
-            lag = self.scheduler.elapsed(now) - skip.scheduled_ms
-            flags = {Quality.SUSPEND} if skip.reason == "suspend" else set()
-            if not now.sync_known:
-                flags.add(Quality.SYNC_UNKNOWN)
+            offset = skip.scheduled_ms - self.scheduler.elapsed(skip.anchor)
             timing = Timing(
-                now.utc - timedelta(milliseconds=lag),
+                skip.anchor.utc + timedelta(milliseconds=offset),
                 None,
                 None,
                 None,
                 None,
-                frozenset(flags),
+                Timing.capture(skip.anchor, now).flags,
             )
             sample = self.session.observe(
                 REGISTRY[op.probe_id],
@@ -155,7 +152,9 @@ class _Recording:
         if execution is None:
             reason = "cancelled" if attempt.task.cancelled() else "missed_deadline"
             self.scheduler.finish(key, success=False)
-            self.suppress(Skipped(op, work.scheduled_ms, reason), attempt.parent)
+            self.suppress(
+                Skipped(op, work.scheduled_ms, reason, work.anchor), attempt.parent
+            )
             return
         start, finish, result = execution.start, execution.finish, execution.result
         if finish.suspended_ms != start.suspended_ms:
@@ -169,15 +168,13 @@ class _Recording:
             and outcome not in (Outcome.SUCCESS, Outcome.CANCELLED, Outcome.UNSUPPORTED)
         )
         if op.requested:
-            lag = self.scheduler.elapsed(start) - work.scheduled_ms
+            offset = work.scheduled_ms - self.scheduler.elapsed(work.anchor)
             scheduled = replace(
-                start,
-                utc=start.utc - timedelta(milliseconds=lag),
-                monotonic_ms=start.monotonic_ms - lag,
+                work.anchor,
+                utc=work.anchor.utc + timedelta(milliseconds=offset),
+                monotonic_ms=work.anchor.monotonic_ms + offset,
             )
             parent = attempt.parent
-            if parent:
-                scheduled = replace(scheduled, utc=parent.timing.scheduled_utc)
             sample = self.session.observe(
                 REGISTRY[op.probe_id],
                 outcome,
@@ -195,7 +192,9 @@ class _Recording:
             )
             if not self.writer.submit(sample):
                 retry = False
-                self.suppress(Skipped(op, work.scheduled_ms, "writer_full"))
+                self.suppress(
+                    Skipped(op, work.scheduled_ms, "writer_full", work.anchor)
+                )
         queued = self.scheduler.finish(
             key,
             addresses=result.addresses,

@@ -2,6 +2,7 @@ import asyncio
 import json
 import sqlite3
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -282,6 +283,8 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gap.outcome, Outcome.SKIPPED)
         self.assertFalse(gap.attempted)
         self.assertIn(Quality.SUSPEND, gap.timing.flags)
+        self.assertNotIn(Quality.CLOCK_JUMP, gap.timing.flags)
+        self.assertEqual(gap.timing.scheduled_utc.second, 1)
         self.assertEqual(last.timing.scheduled_utc.second, 3)
         (event,) = self.events(report)
         self.assertEqual(event["kind"], "suppression")
@@ -352,6 +355,86 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
                 }
             )
         )
+
+    async def check_jump_during_cooldown(self, jump_ms):
+        self.clock.sync_known = True
+        due = self.clock.read().utc
+
+        async def sleep(ms):
+            if self.clock.now_ms == 0:
+                self.clock.jump(jump_ms)
+            self.clock.advance(ms)
+
+        async def execute(work, result):
+            if work.operation.probe_id == "resolve":
+                result.addresses = ("1.1.1.1",)
+                result.outcome = Outcome.SUCCESS
+            elif work.attempt == 1:
+                result.outcome = Outcome.REFUSAL
+                result.retry = True
+            else:
+                result.outcome = Outcome.SUCCESS
+
+        report = await run_recording(
+            self.directory,
+            self.remote(),
+            execute=execute,
+            clock=self.clock.read,
+            sleep_ms=sleep,
+        )
+        first, retry = self.read(report)
+        self.assertEqual(retry.retry_of_sequence, first.sequence)
+        for row, lag in [(first, 2000), (retry, 4000)]:
+            self.assertEqual(row.timing.scheduled_utc, due)
+            self.assertEqual(
+                row.timing.start_utc, due + timedelta(milliseconds=lag + jump_ms)
+            )
+            self.assertEqual(row.timing.lateness_ms, lag)
+            self.assertEqual(row.timing.flags, {Quality.CLOCK_JUMP})
+
+    async def test_forward_jump_during_lookup_cooldown(self):
+        await self.check_jump_during_cooldown(60000)
+
+    async def test_backward_jump_during_lookup_cooldown(self):
+        await self.check_jump_during_cooldown(-60000)
+
+    async def test_execution_jump_does_not_shift_duration_or_flag_next_release(self):
+        self.clock.sync_known = True
+        due = self.clock.read().utc
+
+        async def execute(work, result):
+            if work.scheduled_ms == 0:
+                self.clock.jump(60000)
+            self.clock.advance(10)
+            result.outcome = Outcome.SUCCESS
+
+        first, following = self.read(await self.record(config(2), execute=execute))
+        self.assertEqual(first.timing.flags, {Quality.CLOCK_JUMP})
+        self.assertEqual(first.timing.duration_ms, 10)
+        self.assertEqual(following.timing.scheduled_utc, due + timedelta(seconds=61))
+        self.assertFalse(following.timing.flags)
+
+    async def test_jump_across_coalesced_gap_preserves_first_missed_time(self):
+        self.clock.sync_known = True
+        due = self.clock.read().utc
+
+        async def sleep(ms):
+            if self.clock.now_ms == 30:
+                self.clock.jump(-60000)
+                self.clock.advance(2500)
+            else:
+                self.clock.advance(ms)
+
+        report = await run_recording(
+            self.directory, config(4), clock=self.clock.read, sleep_ms=sleep
+        )
+        _, gap, following = self.read(report)
+        self.assertEqual(gap.timing.scheduled_utc, due + timedelta(seconds=1))
+        self.assertEqual(gap.timing.flags, {Quality.CLOCK_JUMP})
+        self.assertFalse(gap.attempted)
+        self.assertEqual(self.events(report)[0]["details"]["count"], 2)
+        self.assertEqual(following.timing.scheduled_utc, due - timedelta(seconds=57))
+        self.assertFalse(following.timing.flags)
 
     async def test_synthetic_resolution_and_retry_select_exact_addresses(self):
         async def execute(work, result):
