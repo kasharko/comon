@@ -169,7 +169,9 @@ Capacity stays occupied until acknowledgement. The scheduler opens no sockets
 and starts no timers or database writes.
 
 Remote work shares four slots. Specifying `control_targets` reserves one for
-controls. When eligible operations compete, the scheduler favors the one
+controls. Each control ID must identify a declared target used by an enabled
+probe. The recorder checks these IDs before preparing the recording directory.
+When eligible operations compete, the scheduler favors the one
 with the fewest starts relative to its requested frequency. The oldest
 previous start breaks ties. Each operation can wait for one occurrence
 while its previous attempt finishes. The global

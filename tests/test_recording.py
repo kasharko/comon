@@ -2,6 +2,7 @@ import asyncio
 import json
 import sqlite3
 import unittest
+from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,6 +12,7 @@ from comon.configuration import parse_configuration
 from comon.observations import Outcome, Stage
 from comon.recording import run_recording
 from comon.storage import RecordingStore, open_store
+from comon.storage._database import prepare_directory
 from comon.storage.export import export_session
 from comon.storage.writer import RecordingWriter
 from comon.timing import FakeClock, Quality
@@ -340,6 +342,46 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "recording_limit"):
             await self.record(config().model_copy(update={"recording_limit_bytes": 1}))
         self.assertFalse((self.directory / "recordings.sqlite3").exists())
+
+    async def test_unknown_control_leaves_new_directory_absent(self):
+        with self.assertRaisesRegex(ValueError, "Unknown control target"):
+            await self.record(config(), control_targets=["typo"])
+        self.assertFalse(self.directory.exists())
+
+    async def test_unknown_control_preserves_existing_history(self):
+        report = await self.record(config())
+        with self.assertRaisesRegex(ValueError, "Unknown control target"):
+            await self.record(config(), control_targets={"typo"})
+
+        def sessions():
+            with closing(sqlite3.connect(self.directory / "recordings.sqlite3")) as db:
+                return db.execute("SELECT session_id, status FROM sessions").fetchall()
+
+        self.assertEqual(
+            await asyncio.to_thread(sessions),
+            [(str(report.session.session_id), "completed")],
+        )
+        self.assertEqual(len(self.read(report)), 1)
+
+    async def test_control_selection_is_frozen_before_preparation(self):
+        controls = ["site", "site"]
+
+        def prepare(directory):
+            controls.append("typo")
+            self.clock.advance(500)
+            prepare_directory(directory)
+
+        async def execute(work, result):
+            result.addresses = ("1.1.1.1",)
+            result.outcome = Outcome.SUCCESS
+
+        with patch("comon.recording.prepare_directory", side_effect=prepare):
+            report = await self.record(
+                self.remote(), execute=execute, control_targets=controls
+            )
+        (row,) = self.read(report)
+        self.assertEqual(row.outcome, Outcome.SUCCESS)
+        self.assertEqual(row.timing.scheduled_utc.microsecond, 500000)
 
     def remote(self, **kw):
         return parse_configuration(

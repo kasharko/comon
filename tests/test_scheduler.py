@@ -55,6 +55,19 @@ class SchedulerTests(unittest.TestCase):
     def make(self, config, **kwargs):
         return Scheduler(config, self.clock.read, disk=DISK, **kwargs)
 
+    def test_controls_require_an_enabled_target(self):
+        config = settings()
+        with self.assertRaisesRegex(ValueError, "Unknown control target"):
+            self.make(config, control_targets=["t0", "typo"])
+        with self.assertRaisesRegex(ValueError, "Unknown control target"):
+            self.make(config.model_copy(update={"targets": ()}), control_targets=["t0"])
+        disabled = config.probes[0].model_copy(update={"enabled": False})
+        with self.assertRaisesRegex(ValueError, "Unknown control target"):
+            self.make(
+                config.model_copy(update={"probes": (disabled,)}),
+                control_targets=["t0"],
+            )
+
     def test_stagger_token_bucket_and_global_concurrency(self):
         scheduler = self.make(settings(5))
         starts = []

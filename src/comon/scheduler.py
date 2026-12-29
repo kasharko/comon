@@ -89,6 +89,18 @@ def _validated(answers: tuple[str, ...], family: int | None) -> tuple[str, ...]:
     return tuple(dict.fromkeys(result))
 
 
+def validate_control_targets(
+    config: RecordingConfig, control_targets: Collection[str]
+) -> frozenset[str]:
+    """Freeze the selection and require targets used by enabled probes."""
+    controls = frozenset(control_targets)
+    declared = {target.id for target in config.targets}
+    enabled = {key for probe in config.probes if probe.enabled for key in probe.targets}
+    if not controls.issubset(declared & enabled):
+        raise ValueError("Unknown control target")
+    return controls
+
+
 class Scheduler:
     """Call advance on wake or completion. Times are elapsed ms including sleep."""
 
@@ -106,9 +118,7 @@ class Scheduler:
         self._end = config.duration_s * 1000
         self._config = config
         self._disk = disk
-        self._controls = frozenset(control_targets)
-        if self._controls - {t.id for t in config.targets}:
-            raise ValueError("Unknown control target")
+        self._controls = validate_control_targets(config, control_targets)
         self._slots = []
         groups: dict[tuple[str, int | None], int] = {}
         preview = estimate_resources(config, disk)

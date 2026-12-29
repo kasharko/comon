@@ -22,7 +22,7 @@ from .observations import (
 )
 from .planner import PlannedOperation
 from .probes import REGISTRY, ProbeResult, simulate_demo
-from .scheduler import Dispatch, Scheduler, Skipped
+from .scheduler import Dispatch, Scheduler, Skipped, validate_control_targets
 from .storage import Suppression
 from .storage._database import prepare_directory
 from .storage.writer import RecordingWriter, WriterStats
@@ -282,6 +282,7 @@ async def run_recording(
     config = parse_configuration(config.model_dump_json())
     if execute is None and any(p.id != "demo" for p in config.probes):
         raise ValueError("A synthetic executor is required for remote operations")
+    controls = validate_control_targets(config, control_targets)
 
     def prepare() -> tuple[DiskSpace, Session]:
         prepare_directory(directory)
@@ -310,7 +311,7 @@ async def run_recording(
     async with RecordingWriter(
         directory, session.metadata, config.snapshot()
     ) as writer:
-        scheduler = Scheduler(config, clock, disk=disk, control_targets=control_targets)
+        scheduler = Scheduler(config, clock, disk=disk, control_targets=controls)
         recording = _Recording(
             session, writer, scheduler, clock, execute or demo, sleep_ms
         )
