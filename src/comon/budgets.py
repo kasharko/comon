@@ -1,6 +1,7 @@
 """Offline preflight estimates for recording and exporting on local volumes."""
 
 import shutil
+import stat
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -186,17 +187,26 @@ def estimate_resources(
     return ResourcePreview(plan, scheduled, high, reasons, suggestion)
 
 
+def measure_recording_disks(
+    directory: Path, export_directory: Path | None
+) -> tuple[DiskSpace, DiskSpace | None]:
+    """Measure each volume once, returning a second reading only for a separate disk."""
+    disk = DiskSpace.measure(directory)
+    if export_directory is None:
+        return disk, None
+    info = export_directory.stat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError("Expected an existing export directory")
+    if info.st_dev == directory.stat().st_dev:
+        return disk, None
+    return disk, DiskSpace.measure(export_directory)
+
+
 def preview_recording(
     config: RecordingConfig, directory: Path, *, export_directory: Path | None = None
 ) -> dict[str, object]:
     """Measure existing directories outside the event loop and return a JSON preview."""
-    disk = DiskSpace.measure(directory)
-    other = None
-    if (
-        export_directory is not None
-        and export_directory.stat().st_dev != directory.stat().st_dev
-    ):
-        other = DiskSpace.measure(export_directory)
+    disk, other = measure_recording_disks(directory, export_directory)
     result = estimate_resources(config, disk, export_disk=other)
     return {
         **result.plan.preview(),

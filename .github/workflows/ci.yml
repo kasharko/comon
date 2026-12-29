@@ -27,19 +27,19 @@ jobs:
       - run: uv run --locked ruff check .
       - run: uv run --locked mypy src
       - run: uv run --locked pytest -m "not live and not browser"
-      - run: uv build --wheel --out-dir build-codex
+      - run: uv build --wheel --out-dir build
       - if: matrix.python == '3.13'
-        run: uv run --locked python tests/transfer.py export build-codex/transfer
+        run: uv run --locked python tests/transfer.py export build/transfer
       - uses: actions/upload-artifact@v4
         if: matrix.python == '3.13'
         with:
           name: synthetic-${{ runner.os }}
-          path: build-codex/transfer/
+          path: build/transfer/
           if-no-files-found: error
           retention-days: 1
       - name: Check core wheel outside checkout
         run: |
-          uv export --locked --no-dev --no-emit-project -o build-codex/core.txt
+          uv export --locked --no-dev --no-emit-project -o build/core.txt
           scratch=$(mktemp -d)
           python -m venv "$scratch/venv"
           if [[ "$RUNNER_OS" == Windows ]]; then
@@ -47,8 +47,8 @@ jobs:
           else
             source "$scratch/venv/bin/activate"
           fi
-          uv pip install --require-hashes -r build-codex/core.txt
-          python -m pip install --no-index build-codex/*.whl
+          uv pip install --require-hashes -r build/core.txt
+          python -m pip install --no-index build/*.whl
           cp -r tests "$scratch/"
           cd "$scratch"
           python -m pip show -f comon
@@ -77,5 +77,5 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: synthetic-${{ matrix.source }}
-          path: build-codex/transfer
-      - run: uv run --locked python tests/transfer.py import build-codex/transfer
+          path: build/transfer
+      - run: uv run --locked python tests/transfer.py import build/transfer

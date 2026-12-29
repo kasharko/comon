@@ -149,6 +149,17 @@ export and 1 MiB of export headroom. The WAL allowance assumes a 60-second
 live export window. Longer snapshots can require more space. Separate
 volumes must each preserve the larger of 512 MiB and 5% of capacity.
 
+For a planned export, pass the same existing parent directory as
+`export_directory=exports` to both `preview_recording(config, directory, ...)`
+and `run_recording(directory, config, ...)`. Startup rechecks available space
+before opening a session. If the directories share a volume or you omit
+`export_directory`, the recording volume must also fit the export workspace.
+
+This check does not reserve space or start an export. CoMon keeps the path
+out of the session settings and continues recording if the export drive
+disconnects. Later, choose a new bundle directory such as `exports / "session-1"`
+for `export_session`, which checks space again.
+
 `fits` checks the conservative scenario against storage, traffic and start rate limits.
 Review `violations` if false. When possible, `suggested_duration_s` gives
 the longest shorter run that fits these estimates without changing intervals.

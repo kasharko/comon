@@ -6,8 +6,9 @@ from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from comon.budgets import DiskSpace, estimate_resources, preview_recording
 from comon.configuration import parse_configuration
 from comon.observations import Outcome, Stage
 from comon.recording import run_recording
@@ -343,6 +344,120 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
             await self.record(config().model_copy(update={"recording_limit_bytes": 1}))
         self.assertFalse((self.directory / "recordings.sqlite3").exists())
 
+    def export_volumes(self, settings):
+        prepare_directory(self.directory)
+        info = self.directory.stat()
+        exports = Mock(spec=Path)
+        exports.stat.return_value = Mock(st_dev=info.st_dev + 1, st_mode=info.st_mode)
+        disk = DiskSpace(10**10, 8 * 10**9)
+        high = estimate_resources(settings, disk).conservative
+        # Leave one byte over the protected reserve on each separate volume.
+        source = DiskSpace(
+            disk.total, disk.reserve + high.peak_bytes - high.export_workspace_bytes + 1
+        )
+        destination = DiskSpace(
+            disk.total, disk.reserve + high.export_workspace_bytes + 1
+        )
+        return exports, source, destination
+
+    async def test_separate_export_volume_matches_preview_without_saving_path(self):
+        settings = config()
+        exports, source, destination = self.export_volumes(settings)
+
+        async def execute(work, result):
+            # A removable export volume may disappear once recording has started.
+            exports.stat.side_effect = FileNotFoundError
+            result.outcome = Outcome.SUCCESS
+
+        with patch.object(
+            DiskSpace, "measure", side_effect=[source, destination, source, destination]
+        ) as measure:
+            preview = preview_recording(
+                settings, self.directory, export_directory=exports
+            )
+            self.assertTrue(preview["fits"])
+            report = await self.record(
+                settings, export_directory=exports, execute=execute
+            )
+            self.assertEqual(
+                [call.args[0] for call in measure.call_args_list],
+                [self.directory, exports, self.directory, exports],
+            )
+        self.assertEqual(exports.stat.call_count, 2)
+        self.assertEqual(self.read(report)[0].outcome, Outcome.SUCCESS)
+        self.assertEqual(report.session.config_hash, settings.config_hash)
+        with open_store(self.directory) as store:
+            self.assertEqual(
+                store.configuration(report.session.session_id), settings.snapshot()
+            )
+
+    async def test_default_and_same_export_volume_keep_combined_budget(self):
+        settings = config()
+        _, source, _ = self.export_volumes(settings)
+        exports = self.directory.parent / "exports"
+        exports.mkdir()
+        for options in ({}, {"export_directory": exports}):
+            with (
+                self.subTest(options=options),
+                patch.object(DiskSpace, "measure", return_value=source) as measure,
+            ):
+                preview = preview_recording(settings, self.directory, **options)
+                self.assertEqual(preview["violations"], ["disk"])
+                with self.assertRaisesRegex(
+                    ValueError, "Recording exceeds limits: disk"
+                ):
+                    await self.record(settings, **options)
+                self.assertEqual(measure.call_count, 2)
+        self.assertEqual(list(self.directory.iterdir()), [])
+        self.assertEqual(list(exports.iterdir()), [])
+
+    async def test_export_volume_startup_rechecks_both_reserves(self):
+        settings = config()
+        exports, source, destination = self.export_volumes(settings)
+        for violation, recording, export in [
+            ("disk", DiskSpace(source.total, source.free - 1), destination),
+            ("export_disk", source, DiskSpace(destination.total, destination.free - 1)),
+        ]:
+            with (
+                self.subTest(violation=violation),
+                patch.object(
+                    DiskSpace,
+                    "measure",
+                    side_effect=[source, destination, recording, export],
+                ),
+            ):
+                preview = preview_recording(
+                    settings, self.directory, export_directory=exports
+                )
+                self.assertTrue(preview["fits"])
+                with self.assertRaisesRegex(
+                    ValueError, f"Recording exceeds limits: {violation}$"
+                ):
+                    await self.record(settings, export_directory=exports)
+                self.assertEqual(list(self.directory.iterdir()), [])
+
+    async def test_export_directory_disappears_or_becomes_a_file(self):
+        prepare_directory(self.directory)
+        exports = self.directory.parent / "exports"
+        exports.mkdir()
+        settings = config()
+        with patch.object(
+            DiskSpace, "measure", return_value=DiskSpace(10**10, 8 * 10**9)
+        ):
+            preview = preview_recording(
+                settings, self.directory, export_directory=exports
+            )
+            self.assertTrue(preview["fits"])
+        exports.rmdir()
+        with self.assertRaises(FileNotFoundError):
+            await self.record(settings, export_directory=exports)
+        exports.touch()
+        with self.assertRaises(NotADirectoryError):
+            preview_recording(settings, self.directory, export_directory=exports)
+        with self.assertRaises(NotADirectoryError):
+            await self.record(settings, export_directory=exports)
+        self.assertEqual(list(self.directory.iterdir()), [])
+
     async def test_unknown_control_leaves_new_directory_absent(self):
         with self.assertRaisesRegex(ValueError, "Unknown control target"):
             await self.record(config(), control_targets=["typo"])
@@ -623,8 +738,6 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row.values, {"demo.connect": 10, "demo.total": None})
 
     async def test_preflight_has_room_for_exported_suppression(self):
-        from comon.budgets import preview_recording
-
         settings = self.remote()
 
         async def execute(work, result):

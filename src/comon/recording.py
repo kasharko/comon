@@ -8,7 +8,7 @@ from ipaddress import ip_address
 from pathlib import Path
 from time import monotonic_ns
 
-from .budgets import DiskSpace, estimate_resources
+from .budgets import DiskSpace, estimate_resources, measure_recording_disks
 from .configuration import RecordingConfig, parse_configuration
 from .observations import (
     Arm,
@@ -277,8 +277,12 @@ async def run_recording(
     clock: Callable[[], Reading] = _read,
     sleep_ms: Sleep = _sleep,
     control_targets: Collection[str] = (),
+    export_directory: Path | None = None,
 ) -> RecordingReport:
-    """Record offline. Only trusted, explicitly injected fixtures can simulate TCP."""
+    """Record offline. The optional export directory is used only for preflight.
+
+    Only trusted, explicitly injected fixtures can simulate TCP.
+    """
     config = parse_configuration(config.model_dump_json())
     if execute is None and any(p.id != "demo" for p in config.probes):
         raise ValueError("A synthetic executor is required for remote operations")
@@ -286,8 +290,8 @@ async def run_recording(
 
     def prepare() -> tuple[DiskSpace, Session]:
         prepare_directory(directory)
-        disk = DiskSpace.measure(directory)
-        preview = estimate_resources(config, disk)
+        disk, export_disk = measure_recording_disks(directory, export_directory)
+        preview = estimate_resources(config, disk, export_disk=export_disk)
         if not preview.fits:
             raise ValueError(
                 "Recording exceeds limits: " + ", ".join(preview.violations)
