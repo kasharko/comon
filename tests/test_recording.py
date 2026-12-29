@@ -107,6 +107,53 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.retry_of_sequence, first.sequence)
         self.assertEqual(second.timing.scheduled_utc, first.timing.scheduled_utc)
 
+    async def record_overlapping_retry(self, delay_ms):
+        async def execute(work, result):
+            await asyncio.Event().wait()
+
+        async def sleep(ms):
+            # The retry runs from 700 to 1400 ms across the next release.
+            if self.clock.now_ms + ms == 1000:
+                ms += delay_ms
+            self.clock.advance(ms)
+
+        return await run_recording(
+            self.directory,
+            config(2, max_attempts=2, timeout_ms=700),
+            execute=execute,
+            clock=self.clock.read,
+            sleep_ms=sleep,
+        )
+
+    async def test_release_at_lateness_limit_waits_for_active_retry(self):
+        report = await self.record_overlapping_retry(250)
+        first, retry, following = self.read(report)
+        self.assertEqual(first.outcome, Outcome.TIMEOUT)
+        self.assertEqual(retry.retry_of_sequence, first.sequence)
+        self.assertEqual(retry.timing.scheduled_utc, first.timing.scheduled_utc)
+        self.assertEqual(following.attempt, 1)
+        self.assertTrue(following.attempted)
+        self.assertEqual(following.timing.scheduled_utc.second, 1)
+        self.assertEqual(self.events(report), [])
+
+    async def test_missed_release_preserves_active_retry_parent(self):
+        report = await self.record_overlapping_retry(251)
+        first, missed, retry = self.read(report)
+        self.assertEqual(first.outcome, Outcome.TIMEOUT)
+        self.assertEqual(retry.outcome, Outcome.TIMEOUT)
+        self.assertEqual(retry.attempt, 2)
+        self.assertEqual(retry.retry_of_sequence, first.sequence)
+        self.assertEqual(retry.timing.scheduled_utc, first.timing.scheduled_utc)
+        self.assertEqual(missed.outcome, Outcome.SKIPPED)
+        self.assertFalse(missed.attempted)
+        self.assertEqual(missed.timing.scheduled_utc.second, 1)
+        (event,) = self.events(report)
+        details = event["details"]
+        self.assertEqual(details["reason"], "missed_deadline")
+        self.assertEqual(details["scheduled_ms"], 1000)
+        self.assertEqual(details["sequence"], missed.sequence)
+        self.assertIsNone(details["retry_of_sequence"])
+
     async def test_rejected_parent_never_retried(self):
         attempts = []
 

@@ -50,6 +50,7 @@ class RecordingReport:
 @dataclass
 class _Attempt:
     work: Dispatch
+    parent: Observation | None
     start: Reading
     result: ProbeResult
     task: asyncio.Task[None]
@@ -81,13 +82,13 @@ class _Recording:
         self.execute = execute
         self.sleep_ms = sleep_ms
         self.active: dict[int, _Attempt] = {}
-        self.parents: dict[PlannedOperation, Observation] = {}
+        self.waiting_parents: dict[tuple[PlannedOperation, int], Observation] = {}
 
     def suppress(self, skip: Skipped) -> None:
         op = skip.operation
         now = self.clock()
         sample = None
-        parent = self.parents.pop(op, None)
+        parent = self.waiting_parents.pop((op, skip.scheduled_ms), None)
         if op.requested and not parent and skip.reason != "writer_full":
             lag = self.scheduler.elapsed(now) - skip.scheduled_ms
             flags = {Quality.SUSPEND} if skip.reason == "suspend" else set()
@@ -159,7 +160,7 @@ class _Recording:
                 utc=attempt.start.utc - timedelta(milliseconds=lag),
                 monotonic_ms=attempt.start.monotonic_ms - lag,
             )
-            parent = self.parents.pop(op) if work.attempt > 1 else None
+            parent = attempt.parent
             if parent:
                 scheduled = replace(scheduled, utc=parent.timing.scheduled_utc)
             sample = self.session.observe(
@@ -189,7 +190,7 @@ class _Recording:
         )
 
         if queued and op.requested:
-            self.parents[op] = sample
+            self.waiting_parents[op, work.scheduled_ms] = sample
 
     async def _wake(self, deadline: int) -> None:
         # A synchronous fixture may already have completed before this timer runs.
@@ -212,9 +213,16 @@ class _Recording:
                 for skip in decision.skipped:
                     self.suppress(skip)
                 for work in decision.starts:
+                    # A later release can be skipped while this retry is active.
+                    parent = None
+                    if work.operation.requested and work.attempt > 1:
+                        parent = self.waiting_parents.pop(
+                            (work.operation, work.scheduled_ms)
+                        )
                     result = ProbeResult()
                     self.active[work.id] = _Attempt(
                         work,
+                        parent,
                         self.clock(),
                         result,
                         asyncio.create_task(self.execute(work, result)),
