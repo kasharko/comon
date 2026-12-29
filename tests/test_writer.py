@@ -4,8 +4,10 @@ import threading
 import unittest
 from contextlib import closing
 from dataclasses import replace
+from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 from unittest.mock import patch
 
 from comon.interchange import decode_observation
@@ -107,12 +109,50 @@ class WriterTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(RecordingStore, "save_batch", notify),
-            patch("comon.storage.writer.monotonic", side_effect=[0, 0.25]),
+            patch("comon.storage.writer.monotonic", side_effect=[0, 0.25, 0.26]),
         ):
             async with RecordingWriter(self.directory, self.session, {}) as writer:
                 writer.submit(self.sample)
                 await wait_for_event(done)
                 self.addCleanup(self.check_saved, [self.sample])
+        self.assertEqual(writer.stats.max_busy_gap_ms, 260)
+
+    async def test_sustained_commits_visible_to_a_second_connection(self):
+        # Keep submitting below the 32-row threshold for several one-second windows.
+        visible = []
+        save = RecordingStore.save_batch
+
+        def observe(store, batch):
+            save(store, batch)
+            with closing(
+                sqlite3.connect(self.directory / "recordings.sqlite3")
+            ) as reader:
+                count = reader.execute("SELECT COUNT(*) FROM attempts").fetchone()[0]
+            visible.append((monotonic(), count, batch[-1].sequence))
+
+        writer = RecordingWriter(self.directory, self.session, {})
+        with patch.object(RecordingStore, "save_batch", observe):
+            async with writer:
+                start = monotonic()
+                sequence = 0
+                while monotonic() - start < 3.2:
+                    sequence += 1
+                    self.assertTrue(
+                        writer.submit(replace(self.sample, sequence=sequence))
+                    )
+                    await asyncio.sleep(0.05)
+                stop = monotonic()
+                during = list(visible)
+        self.assertGreaterEqual(len(during), 3)
+        times = [start, *(t for t, _, _ in during), stop]
+        gaps = [b - a for a, b in pairwise(times)]
+        self.assertLessEqual(max(gaps), 1.0, gaps)
+        self.assertTrue(all(count == expected for _, count, expected in visible))
+        self.assertEqual(visible[-1][1], sequence)
+        self.assertEqual(writer.stats.committed, sequence)
+        self.assertEqual(writer.stats.late_commits, 0)
+        self.assertLessEqual(writer.stats.max_busy_gap_ms, 1000)
+        self.assertEqual(writer.stats.dropped, 0)
 
     async def test_failed_batch_rolls_back_and_reports_all_unsaved_work(self) -> None:
         writer = RecordingWriter(self.directory, self.session, {}, batch_size=3)
@@ -244,3 +284,40 @@ class WriterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(writer.stats.committed, 0)
         self.addCleanup(self.check_saved, [])
         self.addCleanup(self.check_status, "interrupted")
+
+    async def test_busy_commit_gaps_exclude_idle_time_and_count_slow_commits(self):
+        now = 0.0
+        release = threading.Event()
+        drained = threading.Event()
+        save = RecordingStore.save_batch
+
+        def controlled(store, batch):
+            nonlocal now
+            if not release.wait(5):
+                raise TimeoutError
+            save(store, batch)
+            now += {1: 0.75, 2: 1, 3: 1.25, 4: 0.5}[batch[0].sequence]
+
+        def timestamp():
+            value = now
+            if value == 3.0:
+                drained.set()
+            return value
+
+        writer = RecordingWriter(self.directory, self.session, {}, batch_size=1)
+        with (
+            patch.object(RecordingStore, "save_batch", controlled),
+            patch("comon.storage.writer.monotonic", side_effect=timestamp),
+        ):
+            async with writer:
+                for sequence in range(1, 4):
+                    self.assertTrue(
+                        writer.submit(replace(self.sample, sequence=sequence))
+                    )
+                release.set()
+                await wait_for_event(drained)
+                now += 60
+                self.assertTrue(writer.submit(replace(self.sample, sequence=4)))
+        self.assertEqual(writer.stats.committed, 4)
+        self.assertEqual(writer.stats.late_commits, 1)
+        self.assertEqual(writer.stats.max_busy_gap_ms, 1250)

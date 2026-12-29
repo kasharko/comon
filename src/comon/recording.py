@@ -1,0 +1,298 @@
+"""Run a validated synthetic recording with one scheduler and one SQLite writer."""
+
+import asyncio
+from collections.abc import Callable, Collection, Coroutine
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from ipaddress import ip_address
+from pathlib import Path
+from time import monotonic_ns
+
+from .budgets import DiskSpace, estimate_resources
+from .configuration import RecordingConfig, parse_configuration
+from .observations import (
+    Arm,
+    Connection,
+    Observation,
+    Outcome,
+    Session,
+    SessionMetadata,
+    Stage,
+    installation_id,
+)
+from .planner import PlannedOperation
+from .probes import REGISTRY, ProbeResult, simulate_demo
+from .scheduler import Dispatch, Scheduler, Skipped
+from .storage import Suppression
+from .storage._database import prepare_directory
+from .storage.writer import RecordingWriter, WriterStats
+from .timing import Quality, Reading, Timing
+
+type Execute = Callable[[Dispatch, ProbeResult], Coroutine[object, object, None]]
+type Sleep = Callable[[int], Coroutine[object, object, None]]
+
+
+def _read() -> Reading:
+    return Reading(datetime.now(UTC), monotonic_ns() // 1_000_000)
+
+
+async def _sleep(ms: int) -> None:
+    await asyncio.sleep(ms / 1000)
+
+
+@dataclass(frozen=True)
+class RecordingReport:
+    session: SessionMetadata
+    stats: WriterStats
+    observed_traffic_bytes: int
+
+
+@dataclass
+class _Attempt:
+    work: Dispatch
+    start: Reading
+    result: ProbeResult
+    task: asyncio.Task[None]
+
+
+def _connection(op: PlannedOperation, address: str | None = None) -> Connection:
+    return Connection(
+        op.target_id or op.probe_id,
+        Arm.FRESH if op.target_id else Arm.CONTROL,
+        ip_address(address) if address else None,
+        4 if op.family == 4 else 6 if op.family == 6 else None,
+    )
+
+
+class _Recording:
+    def __init__(
+        self,
+        session: Session,
+        writer: RecordingWriter,
+        scheduler: Scheduler,
+        clock: Callable[[], Reading],
+        execute: Execute,
+        sleep_ms: Sleep,
+    ) -> None:
+        self.session = session
+        self.writer = writer
+        self.scheduler = scheduler
+        self.clock = clock
+        self.execute = execute
+        self.sleep_ms = sleep_ms
+        self.active: dict[int, _Attempt] = {}
+        self.parents: dict[PlannedOperation, Observation] = {}
+
+    def suppress(self, skip: Skipped) -> None:
+        op = skip.operation
+        now = self.clock()
+        sample = None
+        parent = self.parents.pop(op, None)
+        if op.requested and not parent and skip.reason != "writer_full":
+            lag = self.scheduler.elapsed(now) - skip.scheduled_ms
+            flags = {Quality.SUSPEND} if skip.reason == "suspend" else set()
+            if not now.sync_known:
+                flags.add(Quality.SYNC_UNKNOWN)
+            timing = Timing(
+                now.utc - timedelta(milliseconds=lag),
+                None,
+                None,
+                None,
+                None,
+                frozenset(flags),
+            )
+            sample = self.session.observe(
+                REGISTRY[op.probe_id],
+                Outcome.SKIPPED,
+                Stage.NONE,
+                {},
+                timing=timing,
+                connection=_connection(op),
+            )
+        self.writer.suppress(
+            Suppression(
+                self.session.metadata,
+                now.utc,
+                skip.reason,
+                op.probe_id,
+                op.target_id,
+                op.family,
+                skip.scheduled_ms,
+                skip.count,
+                sample,
+                parent.sequence if parent else None,
+            )
+        )
+
+    async def finish(self, key: int, forced: Outcome | None = None) -> None:
+        attempt = self.active[key]
+        work, result = attempt.work, attempt.result
+        op = work.operation
+        if forced:
+            attempt.task.cancel()
+            await asyncio.gather(attempt.task, return_exceptions=True)
+        try:
+            attempt.task.result()
+        except asyncio.CancelledError:
+            forced = forced or Outcome.CANCELLED
+        except TimeoutError:
+            result.outcome = Outcome.TIMEOUT
+        except Exception:  # noqa: BLE001 - retain partial progress on adapter failure
+            result.outcome = Outcome.INTERNAL_ERROR
+            result.retry = False
+        del self.active[key]
+        now = self.clock()
+        if now.suspended_ms != attempt.start.suspended_ms:
+            forced = Outcome.CANCELLED
+        elif not forced and self.scheduler.elapsed(now) >= work.deadline_ms:
+            forced = Outcome.TIMEOUT
+        outcome = forced or result.outcome
+        retry = (
+            (result.retry or outcome == Outcome.TIMEOUT)
+            and work.attempt < op.attempts_per_start
+            and outcome not in (Outcome.SUCCESS, Outcome.CANCELLED, Outcome.UNSUPPORTED)
+        )
+        if op.requested:
+            lag = self.scheduler.elapsed(attempt.start) - work.scheduled_ms
+            scheduled = replace(
+                attempt.start,
+                utc=attempt.start.utc - timedelta(milliseconds=lag),
+                monotonic_ms=attempt.start.monotonic_ms - lag,
+            )
+            parent = self.parents.pop(op) if work.attempt > 1 else None
+            if parent:
+                scheduled = replace(scheduled, utc=parent.timing.scheduled_utc)
+            sample = self.session.observe(
+                REGISTRY[op.probe_id],
+                outcome,
+                result.stage,
+                result.values,
+                timing=Timing.capture(scheduled, attempt.start, now),
+                connection=replace(
+                    _connection(op, work.address),
+                    interface=result.interface,
+                    connection_id=result.connection_id,
+                    reused=result.reused,
+                    idle_ms=result.idle_ms,
+                ),
+                retry_of=parent,
+            )
+            if not self.writer.submit(sample):
+                retry = False
+                self.suppress(Skipped(op, work.scheduled_ms, "writer_full"))
+        queued = self.scheduler.finish(
+            key,
+            addresses=result.addresses,
+            observed_bytes=result.observed_bytes,
+            retry=retry,
+            success=outcome == Outcome.SUCCESS,
+        )
+
+        if queued and op.requested:
+            self.parents[op] = sample
+
+    async def _wake(self, deadline: int) -> None:
+        # A synchronous fixture may already have completed before this timer runs.
+        if not any(a.task.done() for a in self.active.values()):
+            remaining = deadline - self.scheduler.elapsed(self.clock())
+            if remaining > 0:
+                await self.sleep_ms(remaining)
+
+    async def run(self) -> None:
+        failure = asyncio.create_task(self.writer.wait_failed())
+        try:
+            while not failure.done():
+                for key in list(self.active):
+                    if self.active[key].task.done():
+                        await self.finish(key)
+                decision = self.scheduler.advance()
+                now = self.scheduler.elapsed(self.clock())
+                for key in decision.cancel:
+                    await self.finish(key, Outcome.TIMEOUT)
+                for skip in decision.skipped:
+                    self.suppress(skip)
+                for work in decision.starts:
+                    result = ProbeResult()
+                    self.active[work.id] = _Attempt(
+                        work,
+                        self.clock(),
+                        result,
+                        asyncio.create_task(self.execute(work, result)),
+                    )
+                if decision.delay_ms is None:
+                    break
+                if decision.cancel:
+                    continue
+                timer = asyncio.create_task(self._wake(now + decision.delay_ms))
+                try:
+                    await asyncio.wait(
+                        [timer, failure, *(a.task for a in self.active.values())],
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    timer.cancel()
+                    await asyncio.gather(timer, return_exceptions=True)
+                if not timer.cancelled():
+                    timer.result()
+        finally:
+            self.scheduler.cancel()
+            failure.cancel()
+            for attempt in self.active.values():
+                attempt.task.cancel()
+            await asyncio.gather(
+                failure, *(a.task for a in self.active.values()), return_exceptions=True
+            )
+            if failure.cancelled():
+                for key in list(self.active):
+                    await self.finish(key, Outcome.CANCELLED)
+
+
+async def run_recording(
+    directory: Path,
+    config: RecordingConfig,
+    *,
+    execute: Execute | None = None,
+    clock: Callable[[], Reading] = _read,
+    sleep_ms: Sleep = _sleep,
+    control_targets: Collection[str] = (),
+) -> RecordingReport:
+    """Record offline. Only trusted, explicitly injected fixtures can simulate TCP."""
+    config = parse_configuration(config.model_dump_json())
+    if execute is None and any(p.id != "demo" for p in config.probes):
+        raise ValueError("A synthetic executor is required for remote operations")
+
+    def prepare() -> tuple[DiskSpace, Session]:
+        prepare_directory(directory)
+        disk = DiskSpace.measure(directory)
+        preview = estimate_resources(config, disk)
+        if not preview.fits:
+            raise ValueError(
+                "Recording exceeds limits: " + ", ".join(preview.violations)
+            )
+        session = Session(installation_id(directory), config, synthetic=True)
+        return disk, session
+
+    async def demo(work: Dispatch, result: ProbeResult) -> None:
+        remaining = work.deadline_ms - work.start_ms
+
+        async def wait(ms: int) -> None:
+            nonlocal remaining
+            await sleep_ms(min(ms, remaining))
+            remaining -= ms
+            if remaining <= 0:
+                raise TimeoutError
+
+        await simulate_demo(result, wait)
+
+    disk, session = await asyncio.to_thread(prepare)
+    async with RecordingWriter(
+        directory, session.metadata, config.snapshot()
+    ) as writer:
+        scheduler = Scheduler(config, clock, disk=disk, control_targets=control_targets)
+        recording = _Recording(
+            session, writer, scheduler, clock, execute or demo, sleep_ms
+        )
+        await recording.run()
+    return RecordingReport(
+        session.metadata, writer.stats, scheduler.observed_traffic_bytes
+    )

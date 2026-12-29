@@ -1,7 +1,5 @@
 """In-memory contract for one probe attempt and its session."""
 
-import hashlib
-import json
 import os
 import sys
 from collections.abc import Mapping
@@ -13,33 +11,16 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 from . import __version__
-from .probes import ProbeSpec
+from ._json import configuration_hash as configuration_hash  # noqa: PLC0414 - public re-export
+from ._json import configuration_json
+from .configuration import RecordingConfig, parse_configuration
+from .probes import REGISTRY, ProbeSpec
+from .probes import Outcome as Outcome  # noqa: PLC0414 - public re-export
+from .probes import Stage as Stage  # noqa: PLC0414 - public re-export
 from .timing import Timing
 
 SCHEMA_VERSION = "1.0"
-
-
-class Outcome(StrEnum):
-    SUCCESS = "success"
-    TIMEOUT = "timeout"
-    REFUSAL = "refusal"
-    RESOLUTION_ERROR = "resolution_error"
-    TLS_ERROR = "tls_error"
-    PROTOCOL_ERROR = "protocol_error"
-    UNSUPPORTED = "unsupported"
-    SKIPPED = "skipped"
-    CANCELLED = "cancelled"
-    INTERNAL_ERROR = "internal_error"
-
-
-class Stage(StrEnum):
-    NONE = "none"
-    RESOLVED = "resolved"
-    CONNECTED = "connected"
-    TLS_ESTABLISHED = "tls_established"
-    REQUEST_SENT = "request_sent"
-    FIRST_BYTE = "first_byte"
-    COMPLETE = "complete"
+SELECTIVE_SCHEMA_VERSION = "1.1"
 
 
 def installation_id(state_dir: Path) -> UUID:
@@ -59,33 +40,6 @@ def installation_id(state_dir: Path) -> UUID:
         device = uuid4()
         stream.write(str(device).encode("ascii"))
     return device
-
-
-def _check_json(value: object) -> None:
-    # json.dumps otherwise silently converts integer keys to strings.
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise TypeError("Configuration keys must be strings")
-            _check_json(item)
-    elif isinstance(value, list):
-        for item in value:
-            _check_json(item)
-    elif value is not None and not isinstance(value, (str, bool, int, float)):
-        raise TypeError("Expected a JSON configuration value")
-
-
-def configuration_hash(config: dict[str, object]) -> str:
-    """Hash compact, sorted UTF-8 JSON while retaining array order."""
-    _check_json(config)
-    data = json.dumps(
-        config,
-        sort_keys=True,
-        allow_nan=False,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
-    return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
 class Arm(StrEnum):
@@ -217,13 +171,26 @@ class Session:
     def __init__(
         self,
         device_id: UUID,
-        config: dict[str, object],
+        config: dict[str, object] | RecordingConfig,
         *,
         synthetic: bool,
         preset_version: str | None = None,
     ) -> None:
         if device_id.version != 4:
             raise ValueError("Device ID must be a random UUID")
+        self._retained: dict[str, tuple[str, ...]] | None = None
+        version = SCHEMA_VERSION
+        # Legacy demo sessions used unversioned dictionaries.
+        if isinstance(config, dict) and "schema_version" in config:
+            config = parse_configuration(configuration_json(config))
+        if not isinstance(config, dict):
+            self._retained = {p.id: p.retain for p in config.probes if p.enabled}
+            if any(
+                len(ids) != len(REGISTRY[key].metrics)
+                for key, ids in self._retained.items()
+            ):
+                version = SELECTIVE_SCHEMA_VERSION
+            config = config.snapshot()
         self._metadata = SessionMetadata(
             device_id,
             uuid4(),
@@ -231,6 +198,7 @@ class Session:
             synthetic,
             _os_version(),
             preset_version,
+            schema_version=version,
         )
         self._sequence = 0
 
@@ -249,12 +217,17 @@ class Session:
         connection: Connection,
         retry_of: Observation | None = None,
     ) -> Observation:
-        """Capture exactly one value per declared metric, in registry order."""
+        """Capture one value per retained metric, in registry order."""
         if not isinstance(outcome, Outcome) or not isinstance(last_stage, Stage):
             raise TypeError("Expected an Outcome and a Stage")
         ids = {metric.id for metric in spec.metrics}
         if len(ids) != len(spec.metrics) or not ids.issuperset(values):
             raise ValueError("Duplicate or unknown metric ID")
+        retained = ids
+        if self._retained is not None:
+            if spec.id not in self._retained or spec != REGISTRY[spec.id]:
+                raise ValueError("Probe is not enabled for this session")
+            retained = set(self._retained[spec.id])
         metrics = []
         for metric in spec.metrics:
             value = values.get(metric.id)
@@ -264,7 +237,8 @@ class Session:
                 or not metric.minimum <= value <= metric.maximum
             ):
                 raise ValueError(f"Invalid value for {metric.id}")
-            metrics.append(MetricValue(metric.id, metric.unit, value))
+            if metric.id in retained:
+                metrics.append(MetricValue(metric.id, metric.unit, value))
         observation = Observation(
             session=self._metadata,
             sequence=self._sequence + 1,

@@ -36,9 +36,14 @@ def _private_file(path: Path) -> None:
     _check_private(path)
 
 
+def reserve_bytes(total: int) -> int:
+    """Keep 512 MiB or 5% of the volume free, whichever is larger."""
+    return max(512 * 1024**2, (total + 19) // 20)
+
+
 def check_space(directory: Path, required: int = 0) -> None:
     usage = shutil.disk_usage(directory)
-    reserve = max(512 * 1024**2, (usage.total + 19) // 20)
+    reserve = reserve_bytes(usage.total)
     if usage.free - required <= reserve:
         raise OSError(errno.ENOSPC, "Recording would use reserved disk space")
 
@@ -98,10 +103,14 @@ def _initialize(db: sqlite3.Connection, directory: Path, owner: bool) -> None:
     )
 
 
-@contextmanager
-def connection(directory: Path) -> Iterator[tuple[sqlite3.Connection, bool]]:
+def prepare_directory(directory: Path) -> None:
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     _check_private(directory)
+
+
+@contextmanager
+def connection(directory: Path) -> Iterator[tuple[sqlite3.Connection, bool]]:
+    prepare_directory(directory)
     path = directory / "recordings.sqlite3"
     lock_path = directory / "writer.lock"
     _private_file(path)
@@ -130,5 +139,9 @@ def connection(directory: Path) -> Iterator[tuple[sqlite3.Connection, bool]]:
             # A snapshot held by an exporter must not block the next commit.
             if owner and db.execute("PRAGMA journal_mode = WAL").fetchone()[0] != "wal":
                 raise RuntimeError("Recording requires SQLite write-ahead logging")
+            if owner:
+                # Spread checkpoint I/O over smaller commits. A pinned snapshot
+                # can still keep the WAL growing until its reader releases it.
+                db.execute("PRAGMA wal_autocheckpoint = 128")
             db.row_factory = sqlite3.Row
             yield db, owner

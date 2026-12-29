@@ -2,7 +2,8 @@
 
 CoMon is a home network diagnostics project. The current demo simulates
 one operation with a fake clock. It sends no network traffic and saves
-no recordings.
+no recordings. The Python recording service can save a series of synthetic
+measurements to SQLite.
 
 ## Run the demo
 
@@ -21,11 +22,193 @@ Connection time = 10 ms
 Total time = 30 ms
 ```
 
+## Validate a recording configuration
+
+The Python API accepts version 1.0 JSON up to 64 KiB. This example
+prints the settings after defaults are applied and starts no measurements.
+
+```sh
+uv run --locked python - <<'PY'
+import json
+from comon.configuration import parse_configuration
+
+config = parse_configuration("""
+{
+  "schema_version": "1.0",
+  "duration_s": 3600,
+  "probes": [{"id": "demo", "retain": ["demo.total"]}]
+}
+""")
+print(json.dumps(config.snapshot(), indent=2))
+print(config.config_hash)
+PY
+```
+
+Each probe ID appears once. Disabled probes and unused targets belonging
+to them are removed before hashing. An empty probe list selects offline
+mode. Omit `retain` to keep all metrics or use `[]` to keep only attempt
+metadata. `ChartPreferences.visible` controls display separately.
+Pass the parsed configuration to `Session` and its `snapshot()` to storage.
+
+TCP settings support planning and injected synthetic fixtures. No TCP
+implementation, DNS lookup or target approval is included at this stage.
+
+```json
+{
+  "schema_version": "1.0",
+  "targets": [{"id": "web", "host": "example.com", "families": [4]}],
+  "probes": [{"id": "tcp", "targets": ["web"], "interval_s": 20,
+              "timeout_ms": 5000, "max_attempts": 1}]
+}
+```
+
+Use at most eight distinct public targets. Hostnames default to both
+families. For IP literals specify only their matching family. TCP accepts
+intervals of at least 5 seconds and timeouts up to 5000 ms. Duration
+defaults to one hour. Provisional limits are 31 days and three attempts
+including the first. The default `recording_limit_bytes` is 1 GiB and
+`daily_traffic_bytes` is 100 MiB.
+
+## Preview measurement counts
+
+`build_plan` accepts a validated configuration and performs no network I/O.
+The same input always produces the same dependency-first list. Each row
+describes a recurring operation for one target and family, or a local
+operation. `implemented` indicates whether a probe implementation exists.
+It does not grant permission to run it.
+
+```sh
+uv run --locked python - <<'PY'
+import json
+from comon.configuration import parse_configuration
+from comon.planner import build_plan
+
+config = parse_configuration("""
+{
+  "schema_version": "1.0",
+  "duration_s": 3600,
+  "targets": [
+    {"id": "a", "host": "a.example.com", "families": [4]},
+    {"id": "b", "host": "b.example.com", "families": [4]}
+  ],
+  "probes": [{"id": "tcp", "targets": ["a", "b"], "max_attempts": 2}]
+}
+""")
+print(json.dumps(build_plan(config).preview(), indent=2))
+PY
+```
+
+At the default 20-second interval the example requests 360 TCP measurements
+and allows for 360 hostname lookups. The 720 planned operations can reach
+1,440 attempts if each needs one retry. Numeric addresses skip lookup.
+A partial final interval counts once. Per-minute figures are averages over
+the run, not peak rates. Sample counts include one slot per retained metric
+per scheduled measurement before retries, even if its value is unavailable.
+
+Compatible prerequisites with the same probe, target and family are shared.
+Conflicting intervals, deadlines or attempt limits are rejected. Budget
+checks, start times and real TCP connections are outside this preview.
+
+## Check recording and export budgets
+
+Call `preview_recording` outside the event loop. Pass existing directories
+for the recording and, optionally, the intended export volume. This reads
+disk capacity and free space without creating files or contacting targets.
+
+```sh
+uv run --locked python - <<'PY'
+import json
+from pathlib import Path
+from comon.budgets import preview_recording
+from comon.configuration import parse_configuration
+
+config = parse_configuration("""
+{
+  "schema_version": "1.0",
+  "duration_s": 3600,
+  "targets": [{"id": "web", "host": "example.com", "families": [4]}],
+  "probes": [{"id": "tcp", "targets": ["web"], "max_attempts": 2}]
+}
+""")
+print(json.dumps(preview_recording(config, Path(".")), indent=2))
+PY
+```
+
+The preview includes the operation plan and two **provisional** scenarios.
+`scheduled` assumes one attempt per start. `conservative` uses every retry
+and adds 50% to storage estimates. The assumptions are included in the
+output. These scenarios are estimates, not statistical confidence limits.
+CPU and observed traffic stay unknown. Traffic allows 512 bytes per
+hostname lookup and 1,024 per TCP attempt. The daily check uses up to
+24 hours of starts, even on multi-day runs. It cannot guarantee a billing limit.
+
+SQLite growth includes rows, retained metrics, indexes, events and fixed
+costs. Export size estimates JSON lines and the manifest separately.
+Peak space includes logs, the SQLite write-ahead log (WAL), one staged
+export and 1 MiB of export headroom. The WAL allowance assumes a 60-second
+live export window. Longer snapshots can require more space. Separate
+volumes must each preserve the larger of 512 MiB and 5% of capacity.
+
+`fits` checks the conservative scenario against storage, traffic and start rate limits.
+Review `violations` if false. When possible, `suggested_duration_s` gives
+the longest shorter run that fits these estimates without changing intervals.
+For a `rate_limit` violation, multiply remote intervals by
+`required_interval_factor` and preview again. This includes lookups and all
+retries. Shortening a run cannot fix its sustained start rate.
+
+## Simulate scheduling offline
+
+`Scheduler.advance()` returns work to start, IDs to cancel, skipped operations
+with reasons and counts, and the delay until the next decision. Call it again
+on completion or when the delay expires. Call `finish()` once per start, after
+cleanup, including for cancellations. The scheduler opens no sockets and
+starts no timers or database writes.
+
+Remote work shares four slots. Specifying `control_targets` reserves one for
+controls. When eligible operations compete, the scheduler favors the one
+with the fewest starts relative to its requested frequency. The oldest
+previous start breaks ties. Each operation can wait for one occurrence
+while its previous attempt finishes. The global
+limit is one start per second on average with a burst of two. Each target and
+each selected IP allows two active operations and one start every two seconds.
+Two names resolving to the same IP therefore share its limits. Supply synthetic
+addresses to `finish()` for lookup operations.
+
+Each start reserves estimated traffic and database space, leaving room for
+logs and the WAL. Reported traffic above the estimate reduces the remaining
+24-hour allowance. Pass updated disk readings to `advance(disk=...)`.
+A missed wake by more than 250 ms drops stale work. Reported sleep counts
+toward the run duration and cancels outstanding work. The next measurement
+keeps its original schedule.
+
+Try a 16-second sleep just after the first measurement at a five-second
+interval. Expect three skipped measurements and 4,000 ms until the next start.
+
+```sh
+uv run --locked python - <<'PY'
+from comon.budgets import DiskSpace
+from comon.configuration import parse_configuration
+from comon.scheduler import Scheduler
+from comon.timing import FakeClock
+
+config = parse_configuration("""
+{"schema_version":"1.0", "duration_s":30,
+ "probes":[{"id":"demo", "interval_s":5}]}
+""")
+clock = FakeClock()
+scheduler = Scheduler(config, clock.read, disk=DiskSpace(10**10, 8*10**9))
+scheduler.finish(scheduler.advance().starts[0].id)
+clock.suspend(16_000)
+step = scheduler.advance()
+print([(s.reason, s.count) for s in step.skipped], step.delay_ms)
+PY
+```
+
 ## Observation model
 
 Each attempt produces one immutable observation identified by its session
 UUID and sequence number (starting at 1). It records the probe ID, outcome,
-last confirmed stage and one value per registered metric, including units.
+last confirmed stage and one value per retained metric, including units.
 Missing values use `None`. A measured zero stays zero.
 
 Session metadata includes the device UUID, synthetic flag, schema and app
@@ -49,7 +232,10 @@ family. Skipped work has no start or measured duration.
 
 `comon.interchange.encode_observation` returns a single JSON string.
 `decode_observation` validates it with Pydantic and restores the immutable
-observation. Schema `1.0` uses UTC timestamps ending in `Z`, explicit
+observation. Schema `1.0` requires all declared metrics. Schema `1.1`
+allows an ordered subset when retention is selective. Omission means
+excluded, while a retained but unavailable value is `null`.
+Both use UTC timestamps ending in `Z`, explicit
 `null` for missing values and a 64 KiB limit per UTF-8 record. Unknown
 versions are rejected. See the [synthetic example](tests/fixtures/observation-v1.json).
 
@@ -96,58 +282,74 @@ sqlite3 -readonly -header -column build-codex/example/recordings.sqlite3 \
 
 ## Background recording
 
-Use one `RecordingWriter` per new session. Its thread opens SQLite, registers
-the session and commits observations in submission order. Producers should
-assign sequence numbers and submit in the same order. For example, these
-three synthetic attempts start five simulated seconds apart.
+Run a three-second synthetic recording. This uses the real event loop,
+the scheduler and one SQLite writer thread. The example creates a private
+directory with a random device ID and adds a new session on each run.
 
 ```sh
 uv run --locked python - <<'PY'
 import asyncio
 from pathlib import Path
-from uuid import uuid4
 
-from comon.observations import Arm, Connection, Outcome, Session, Stage
-from comon.probes import FakeClock, SyntheticProbe
-from comon.storage.writer import RecordingWriter
-from comon.timing import Timing
+from comon.configuration import parse_configuration
+from comon.recording import run_recording
+from comon.storage import open_store
 
-async def main():
-    config = {"probe": "demo", "interval_ms": 5000}
-    session = Session(uuid4(), config, synthetic=True)
-    clock = FakeClock()
-    probe = SyntheticProbe(clock)
-    try:
-        async with RecordingWriter(Path("build-codex/series"), session.metadata, config) as writer:
-            for i in range(3):
-                clock.advance(i * config["interval_ms"] - clock.now_ms)
-                start = clock.read()
-                values = await probe.measure()
-                sample = session.observe(
-                    probe.describe(), Outcome.SUCCESS, Stage.COMPLETE, values,
-                    timing=Timing.capture(start, start, clock.read()),
-                    connection=Connection("demo", Arm.CONTROL),
-                )
-                if not writer.submit(sample):
-                    print("Queue full", sample.sequence)
-        print(session.metadata.session_id, writer.stats)
-    finally:
-        await probe.close()
-
-asyncio.run(main())
+directory = Path("build-codex/series")
+config = parse_configuration("""
+{
+  "schema_version": "1.0", "duration_s": 3,
+  "probes": [{"id": "demo", "interval_s": 1}]
+}
+""")
+report = asyncio.run(run_recording(directory, config))
+key = report.session.session_id
+with open_store(directory) as store:
+    print(key, store.session_status(key), report.stats)
+    for row in store.observations(key):
+        print(row.sequence, row.timing.scheduled_utc, row.outcome, row.values)
 PY
 ```
 
-By default, up to 256 observations can be pending, including the batch being
-written. A batch starts writing at 32 observations or when the oldest queued
-sample has waited 250 ms, whichever comes first. SQLite contention and disk
-latency can extend commit time. A full queue rejects the newest submission
-and increments `dropped`. `True` means queued. Only committed records survive
-an abrupt shutdown reliably.
+Expect three successes one second apart on an idle machine. The demo
+simulates 10 ms to connect and 30 ms total. Actual elapsed time can vary.
+The service checks the plan before opening a session. TCP and lookup work
+require an explicitly supplied synthetic executor. No live adapter is enabled.
 
-Exiting the context drains accepted work. A write failure rolls back the
-batch, stops submissions and counts all unsaved work as `failed`. The context
-raises the error on exit.
+A probe updates its `ProbeResult` as stages finish. Timeouts keep partial
+values and can retry within the configured attempt count. Other failures
+require an explicit retry request. A retry can only reference a failed
+observation accepted by the writer. Both pass through the same ordered queue.
+
+Skipped measurements have no start time or measured values. The writer
+commits the skipped row and its `suppression` event together. A long gap
+uses one row and a count. Skipped setup work and suppressed retries use
+events alone. Exported events appear in `events.jsonl`.
+
+The writer accepts up to 256 pending items by default, including the batch
+being written. An available writer starts a batch at 32 items or once the
+oldest item has waited 250 ms. SQLite attempts a WAL checkpoint after 128
+pages to spread disk writes across the recording. A reader holding a snapshot
+can delay a checkpoint.
+A full queue drops the newest sample and increments `dropped`. The writer
+groups overflow notices by operation and reason for saving at shutdown.
+`committed` counts observations, including skipped rows. `events` counts
+saved event records separately.
+An abrupt exit can lose uncommitted batches and these summaries.
+
+While the queue is busy, the target is one completed commit per second.
+`max_busy_gap_ms` measures the longest wait for a completed batch from the
+previous commit or the oldest queued item, whichever came later. Idle time
+is excluded. `late_commits` counts batches that exceeded one second.
+Check these after recording. Slow disks, lock contention and long pauses
+can still delay commits.
+
+Cancelling the recording task stops active probes, drains accepted results
+and marks the session interrupted. SQLite failures wake the recording and
+propagate to the caller. The writer rolls back a batch if SQLite page growth
+exceeds the recording limit. WAL space is budgeted separately. Estimates
+allow 256 database bytes and 512 export bytes per possible suppression event
+before the storage margin, including setup operations.
 
 ## Recovery and database upgrades
 
@@ -255,5 +457,18 @@ uv run --locked mypy src
 uv run --locked pytest -m "not live and not browser"
 uv build --wheel --out-dir build-codex
 ```
+
+To repeat the two simulated days and the real-time commit checks locally, run
+
+```sh
+uv run --locked pytest -v tests/test_acceptance.py
+uv run --locked pytest -v tests/test_writer.py -k commit
+```
+
+The scheduler test puts eight targets under continuous contention. The
+recording test runs 24 simulated hours with hourly measurements and retries,
+then compares the original SQLite observations with an imported copy.
+The short real-time test checks that a second SQLite connection sees new
+commits while samples are still arriving.
 
 The wheel requires Pydantic 2.12 or later within major version 2. After installation, run `comon --help` or `comon demo`.

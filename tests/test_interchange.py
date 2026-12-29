@@ -115,7 +115,7 @@ class InterchangeTests(unittest.TestCase):
             ("connection.family", 6.0),
             ("timing.flags", ["sync_unknown", "sync_unknown"]),
             ("timing.start_utc", "2020-01-01T10:00:00.1234567Z"),
-            ("session.schema_version", "1.1"),
+            ("session.schema_version", "1.2"),
             ("connection.reused", 1),
             ("connection.unknown", "secret"),
             ("timing.duration_ms", -1),

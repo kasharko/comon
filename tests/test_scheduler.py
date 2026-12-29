@@ -1,0 +1,327 @@
+import json
+import unittest
+from unittest.mock import patch
+
+from comon.budgets import DiskSpace, estimate_resources
+from comon.configuration import parse_configuration
+from comon.scheduler import Scheduler
+from comon.timing import FakeClock
+
+DISK = DiskSpace(10**10, 8 * 10**9)
+
+
+def settings(
+    n=1, *, names=False, local=False, interval=5, attempts=1, duration=60, **kw
+):
+    targets = [
+        {
+            "id": f"t{i}",
+            "host": f"a{i}.example.com" if names else f"1.1.1.{i + 1}",
+            "families": [4],
+        }
+        for i in range(n)
+    ]
+    probes = (
+        [
+            {
+                "id": "tcp",
+                "targets": [t["id"] for t in targets],
+                "interval_s": interval,
+                "max_attempts": attempts,
+            }
+        ]
+        if n
+        else []
+    )
+    if local:
+        probes.append({"id": "demo", "interval_s": 1})
+    return parse_configuration(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "duration_s": duration,
+                "targets": targets,
+                "probes": probes,
+                **kw,
+            }
+        )
+    )
+
+
+class SchedulerTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock()
+
+    def make(self, config, **kwargs):
+        return Scheduler(config, self.clock.read, disk=DISK, **kwargs)
+
+    def test_stagger_token_bucket_and_global_concurrency(self):
+        scheduler = self.make(settings(5))
+        starts = []
+        for t in (0, 100, 200, 300, 400, 1000, 2000, 3000):
+            self.clock.advance(t - self.clock.now_ms)
+            step = scheduler.advance()
+            starts.extend(step.starts)
+        self.assertEqual([x.start_ms for x in starts], [0, 100, 1000, 2000])
+        self.assertEqual(scheduler.in_flight, 4)
+        scheduler.finish(starts[0].id)
+        self.assertEqual(scheduler.advance().starts[0].start_ms, 3000)
+
+    def test_aliases_share_concurrency_and_start_spacing(self):
+        scheduler = self.make(settings(3, names=True, interval=20))
+        starts = []
+        with patch("socket.getaddrinfo", side_effect=AssertionError):
+            for _ in range(25):
+                step = scheduler.advance()
+                for work in step.starts:
+                    if work.operation.probe_id == "resolve":
+                        scheduler.finish(work.id, addresses=("8.8.8.8",))
+                    else:
+                        starts.append(work)
+                if self.clock.now_ms >= 6000:
+                    break
+                self.clock.advance(
+                    min(step.delay_ms, 6000 - self.clock.now_ms)
+                    if not step.starts
+                    else 0
+                )
+        self.assertEqual([w.start_ms for w in starts], [2000, 4000])
+        self.assertEqual(scheduler.in_flight, 2)
+        scheduler.finish(starts[0].id)
+        third = scheduler.advance().starts[0]
+        self.assertEqual(third.address, "8.8.8.8")
+        self.assertEqual(third.start_ms, 6000)
+
+    def test_mixed_and_wrong_family_answers_suppress_tcp(self):
+        for answers in [
+            ("8.8.8.8", "127.0.0.1"),
+            ("::1",),
+            ("2606:4700:4700::1111",),
+            ("bad",),
+            (),
+        ]:
+            scheduler = self.make(settings(names=True))
+            lookup = scheduler.advance().starts[0]
+            scheduler.finish(lookup.id, addresses=answers)
+            step = scheduler.advance()
+            self.assertFalse(step.starts)
+            self.assertEqual(step.skipped[0].reason, "invalid_resolution")
+
+    def test_suspend_discards_old_work_and_counts_towards_end(self):
+        scheduler = self.make(settings(duration=30))
+        first = scheduler.advance().starts[0]
+        self.clock.suspend(16000)
+        step = scheduler.advance()
+        self.assertFalse(step.starts)
+        self.assertEqual(step.cancel, (first.id,))
+        self.assertEqual([(s.reason, s.count) for s in step.skipped], [("suspend", 3)])
+        scheduler.finish(first.id)
+        self.assertEqual(scheduler.advance().delay_ms, 4000)
+        self.clock.advance(4000)
+        self.assertEqual(scheduler.advance().starts[0].scheduled_ms, 20000)
+        self.clock.suspend(11000)
+        self.assertTrue(scheduler.advance().cancel)
+        self.assertFalse(scheduler.advance().starts)
+
+    def test_jump_does_not_move_schedule_and_late_work_is_coalesced(self):
+        scheduler = self.make(settings())
+        scheduler.finish(scheduler.advance().starts[0].id)
+        self.clock.jump(900000)
+        self.assertEqual(scheduler.advance().delay_ms, 5000)
+        self.clock.advance(16200)
+        step = scheduler.advance()
+        self.assertEqual(step.skipped[0].count, 3)
+        self.assertEqual(step.skipped[0].reason, "missed_deadline")
+        self.assertFalse(step.starts)
+        self.assertEqual(step.delay_ms, 3800)
+
+    def test_timeout_keeps_capacity_until_acknowledged(self):
+        scheduler = self.make(settings())
+        work = scheduler.advance().starts[0]
+        self.assertEqual(work.deadline_ms, 5000)
+        self.clock.advance(5000)
+        step = scheduler.advance()
+        self.assertEqual(step.cancel, (work.id,))
+        self.assertFalse(step.starts)
+        self.assertEqual(scheduler.in_flight, 1)
+        self.assertEqual(step.skipped[0].reason, "overlap")
+        scheduler.finish(work.id)
+        self.assertEqual(scheduler.in_flight, 0)
+
+    def test_stop_and_duration_bound(self):
+        scheduler = self.make(settings(duration=1))
+        work = scheduler.advance().starts[0]
+        self.assertEqual(work.deadline_ms, 1000)
+        self.assertEqual(scheduler.cancel(), (work.id,))
+        self.assertEqual(scheduler.cancel(), ())
+        scheduler.finish(work.id)
+        self.assertIsNone(scheduler.advance().delay_ms)
+        with self.assertRaises(KeyError):
+            scheduler.finish(work.id)
+
+    def test_traffic_reserved_before_dispatch_and_local_continues(self):
+        scheduler = self.make(settings(2, local=True, daily_traffic_bytes=1024))
+        first = scheduler.advance()
+        for work in first.starts:
+            scheduler.finish(work.id, observed_bytes=0)
+        self.clock.advance(100)
+        step = scheduler.advance()
+        self.assertIn("daily_traffic", [s.reason for s in step.skipped])
+        self.assertEqual(scheduler.estimated_traffic_bytes, 1024)
+        self.clock.advance(900)
+        self.assertEqual(scheduler.advance().starts[0].operation.probe_id, "demo")
+
+    def test_disk_and_recording_caps_prevent_start(self):
+        scheduler = self.make(settings(recording_limit_bytes=1))
+        self.assertEqual(scheduler.advance().skipped[0].reason, "recording_limit")
+        scheduler = self.make(settings())
+        step = scheduler.advance(disk=DiskSpace(10**10, 1))
+        self.assertEqual(step.skipped[0].reason, "disk")
+        self.assertEqual(scheduler.estimated_traffic_bytes, 0)
+
+    def test_retry_uses_both_limiters_and_budget(self):
+        scheduler = self.make(settings(attempts=2))
+        first = scheduler.advance().starts[0]
+        scheduler.finish(first.id, retry=True, observed_bytes=1400)
+        self.assertEqual(scheduler.advance().delay_ms, 2000)
+        self.clock.advance(2000)
+        retry = scheduler.advance().starts[0]
+        self.assertEqual(retry.attempt, 2)
+        self.assertEqual(scheduler.estimated_traffic_bytes, 2048)
+        self.assertEqual(scheduler.observed_traffic_bytes, 1400)
+        scheduler.finish(retry.id, retry=True)
+        self.assertFalse(scheduler.advance().starts)
+
+    def test_fairness_and_control_slot(self):
+        scheduler = self.make(settings(5), control_targets={"t4"})
+        seen = []
+        for _ in range(80):
+            step = scheduler.advance()
+            seen.extend(step.starts)
+            for work_id in step.cancel:
+                scheduler.finish(work_id)
+            if step.delay_ms is None:
+                break
+            self.clock.advance(step.delay_ms if not step.cancel else 0)
+        self.assertEqual(seen[3].operation.target_id, "t4")
+        self.assertEqual(
+            {w.operation.target_id for w in seen}, {f"t{i}" for i in range(5)}
+        )
+
+    def test_observed_excess_blocks_further_remote_work(self):
+        scheduler = self.make(settings(2, daily_traffic_bytes=2048))
+        first = scheduler.advance().starts[0]
+        scheduler.finish(first.id, observed_bytes=1700)
+        self.clock.advance(100)
+        step = scheduler.advance()
+        self.assertFalse(step.starts)
+        self.assertEqual(step.skipped[0].reason, "daily_traffic")
+        self.assertEqual(scheduler.estimated_traffic_bytes, 1024)
+
+    def test_timeout_retry_requires_acknowledgement(self):
+        scheduler = self.make(settings(interval=20, attempts=2))
+        first = scheduler.advance().starts[0]
+        self.clock.advance(5000)
+        self.assertEqual(scheduler.advance().cancel, (first.id,))
+        scheduler.finish(first.id, retry=True)
+        self.assertEqual(scheduler.advance().starts[0].attempt, 2)
+
+    def test_refuse_excessive_rate_with_alternative(self):
+        for config in [settings(6), settings(names=True, attempts=2)]:
+            with self.assertRaisesRegex(ValueError, "interval"):
+                self.make(config)
+        self.make(settings(6, interval=10))
+        self.make(settings(interval=10, names=True, attempts=2))
+
+    def test_resolver_changes_between_cycles(self):
+        scheduler = self.make(settings(names=True, interval=20))
+        for ip in ("1.1.1.1", "8.8.8.8"):
+            lookup = scheduler.advance().starts[0]
+            scheduler.finish(lookup.id, addresses=(ip,))
+            self.clock.advance(2000)
+            tcp = scheduler.advance().starts[0]
+            self.assertEqual(tcp.address, ip)
+            scheduler.finish(tcp.id)
+            self.clock.advance(18000)
+
+    def test_dual_family_waits_for_other_family(self):
+        config = settings(names=True, interval=20)
+        target = config.targets[0].model_copy(update={"families": (4, 6)})
+        scheduler = self.make(config.model_copy(update={"targets": (target,)}))
+        first = scheduler.advance().starts[0]
+        self.clock.advance(100)
+        self.assertFalse(scheduler.advance().skipped)
+        scheduler.finish(first.id, addresses=("1.1.1.1",))
+        self.clock.advance(1900)
+        self.assertEqual(len(scheduler.advance().starts), 1)
+
+    def test_rolling_budget_expires_after_one_day(self):
+        scheduler = self.make(settings(duration=86410, daily_traffic_bytes=1024))
+        scheduler.finish(scheduler.advance().starts[0].id)
+        self.clock.suspend(86399000)
+        scheduler.advance()
+        self.clock.advance(1000)
+        self.assertEqual(len(scheduler.advance().starts), 1)
+
+    def test_preview_identifies_rate_conflict_even_for_short_run(self):
+        result = estimate_resources(settings(6, duration=1), DISK)
+        self.assertFalse(result.fits)
+        self.assertEqual(result.violations, ("rate_limit",))
+        self.assertEqual(result.plan.preview()["required_interval_factor"], 2)
+        self.assertIsNone(result.suggested_duration_s)
+
+    def test_disk_reserves_room_for_wal_and_logs(self):
+        disk = DiskSpace(DISK.total, DISK.reserve + 1024**2)
+        step = self.make(settings()).advance(disk=disk)
+        self.assertFalse(step.starts)
+        self.assertEqual(step.skipped[0].reason, "disk")
+
+    def test_no_retry_after_short_suspend(self):
+        scheduler = self.make(settings(attempts=2, interval=20))
+        first = scheduler.advance().starts[0]
+        self.clock.suspend(3000)
+        self.assertEqual(scheduler.advance().cancel, (first.id,))
+        scheduler.finish(first.id, retry=True)
+        self.assertEqual(scheduler.advance().delay_ms, 17000)
+
+    def test_late_wake_does_not_replay_waiting_starts(self):
+        scheduler = self.make(settings(4, interval=20))
+        for t in (0, 100, 200, 300):
+            self.clock.advance(t - self.clock.now_ms)
+            for work in scheduler.advance().starts:
+                scheduler.finish(work.id)
+        self.clock.advance(5000)
+        step = scheduler.advance()
+        self.assertFalse(step.starts)
+        self.assertEqual([s.reason for s in step.skipped], ["missed_deadline"] * 2)
+
+    def test_all_families_accounted_for_in_short_run(self):
+        config = settings(8, names=True, interval=60, duration=1)
+        targets = tuple(
+            t.model_copy(update={"families": (4, 6)}) for t in config.targets
+        )
+        scheduler = self.make(config.model_copy(update={"targets": targets}))
+        self.clock.suspend(1000)
+        self.assertEqual(sum(s.count for s in scheduler.advance().skipped), 32)
+
+    def test_expired_lookup_does_not_poison_next_waiting_occurrence(self):
+        scheduler = self.make(settings(names=True))
+        self.clock.advance(200)
+        first = scheduler.advance().starts[0]
+        self.clock.advance(4800)
+        step = scheduler.advance()
+        self.assertFalse(step.starts)
+        self.assertEqual(
+            [(s.operation.probe_id, s.scheduled_ms) for s in step.skipped], [("tcp", 0)]
+        )
+        self.clock.advance(200)
+        self.assertEqual(scheduler.advance().cancel, (first.id,))
+        scheduler.finish(first.id, success=False)
+        step = scheduler.advance()
+        self.assertFalse(step.skipped)
+        (lookup,) = step.starts
+        self.assertEqual(lookup.scheduled_ms, 5000)
+        scheduler.finish(lookup.id, addresses=("1.1.1.1",))
+        self.clock.advance(2000)
+        (tcp,) = scheduler.advance().starts
+        self.assertEqual((tcp.scheduled_ms, tcp.address), (5000, "1.1.1.1"))

@@ -6,18 +6,18 @@ from dataclasses import fields
 
 from pydantic import TypeAdapter
 
-from .observations import SCHEMA_VERSION, Connection, Observation, SessionMetadata
-from .probes import REGISTRY
+from ._json import unique_object
+from .observations import (
+    SCHEMA_VERSION,
+    SELECTIVE_SCHEMA_VERSION,
+    Connection,
+    Observation,
+    SessionMetadata,
+)
+from .probes import recorded_spec
 
 MAX_RECORD_BYTES = 64 * 1024
 _ADAPTER: TypeAdapter[Observation] = TypeAdapter(Observation)
-
-
-def _unique_object(items: list[tuple[str, object]]) -> dict[str, object]:
-    result = dict(items)
-    if len(result) != len(items):
-        raise ValueError("Duplicate JSON field")
-    return result
 
 
 def _check_version(data: object) -> None:
@@ -28,7 +28,7 @@ def _check_version(data: object) -> None:
             pass
         case _:
             raise ValueError("Missing or invalid observation schema version")
-    if version != SCHEMA_VERSION:
+    if version not in (SCHEMA_VERSION, SELECTIVE_SCHEMA_VERSION):
         raise ValueError(
             f"Unsupported observation schema {version}. Upgrade CoMon or export schema {SCHEMA_VERSION}."
         )
@@ -58,10 +58,14 @@ def _validate(record: Observation) -> None:
         not record.attempted or not record.attempt - 1 <= prior < record.sequence
     ):
         raise ValueError("Invalid retry reference")
-    spec = REGISTRY.get(record.probe_id)
-    if spec is None or spec.version != record.probe_version:
+    spec = recorded_spec(record.probe_id, record.probe_version)
+    if spec is None:
         raise ValueError("Unknown probe or version")
-    for metric, definition in zip(record.metrics, spec.metrics, strict=True):
+    definitions = spec.metrics
+    if record.session.schema_version == SELECTIVE_SCHEMA_VERSION:
+        retained = {m.id for m in record.metrics}
+        definitions = tuple(m for m in definitions if m.id in retained)
+    for metric, definition in zip(record.metrics, definitions, strict=True):
         if (metric.id, metric.unit) != (definition.id, definition.unit):
             raise ValueError("Unexpected metric ID or unit")
         if (
@@ -77,7 +81,7 @@ def decode_observation(text: str) -> Observation:
         raise ValueError("Observation exceeds 64 KiB")
     try:
         # Check duplicates and dispatch versions before interpreting the payload.
-        data = json.loads(text, object_pairs_hook=_unique_object)
+        data = json.loads(text, object_pairs_hook=unique_object)
     except RecursionError:
         raise ValueError("Excessive JSON nesting") from None
     _check_version(data)
@@ -103,7 +107,9 @@ def decode_observation(text: str) -> Observation:
             raise ValueError("Duplicate flag")
         _validate(record)
     except (ValueError, TypeError, KeyError):
-        raise ValueError(f"Invalid observation for schema {SCHEMA_VERSION}") from None
+        raise ValueError(
+            f"Invalid observation for schema {data['session']['schema_version']}"
+        ) from None
     return record
 
 

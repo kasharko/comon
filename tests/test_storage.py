@@ -220,3 +220,19 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(
                 list(store.observations(self.session.session_id)), [self.first]
             )
+
+    def test_idle_readers_do_not_require_large_wal_checkpoints(self):
+        # Keep the writer open. Closing would checkpoint and remove the WAL.
+        with open_store(self.directory) as store:
+            store.create_session(self.session, {})
+            for start in range(1, 481, 12):
+                store.save_batch(
+                    [replace(self.first, sequence=i) for i in range(start, start + 12)]
+                )
+            with closing(sqlite3.connect(self.path)) as db:
+                page_size = db.execute("PRAGMA page_size").fetchone()[0]
+                self.assertEqual(
+                    db.execute("SELECT COUNT(*) FROM attempts").fetchone()[0], 480
+                )
+            size = self.path.with_name("recordings.sqlite3-wal").stat().st_size
+            self.assertLess(size, 256 * (page_size + 24) + 32)
