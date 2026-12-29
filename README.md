@@ -165,7 +165,10 @@ cleanup, including for cancellations. The scheduler opens no sockets and
 starts no timers or database writes.
 
 Remote work shares four slots. Specifying `control_targets` reserves one for
-controls. The least recently started eligible operation goes first. The global
+controls. When eligible operations compete, the scheduler favors the one
+with the fewest starts relative to its requested frequency. The oldest
+previous start breaks ties. Each operation can wait for one occurrence
+while its previous attempt finishes. The global
 limit is one start per second on average with a burst of two. Each target and
 each selected IP allows two active operations and one start every two seconds.
 Two names resolving to the same IP therefore share its limits. Supply synthetic
@@ -324,12 +327,22 @@ uses one row and a count. Skipped setup work and suppressed retries use
 events alone. Exported events appear in `events.jsonl`.
 
 The writer accepts up to 256 pending items by default, including the batch
-being written. Batches start at 32 items or after 250 ms of queueing.
+being written. An available writer starts a batch at 32 items or once the
+oldest item has waited 250 ms. SQLite attempts a WAL checkpoint after 128
+pages to spread disk writes across the recording. A reader holding a snapshot
+can delay a checkpoint.
 A full queue drops the newest sample and increments `dropped`. The writer
 groups overflow notices by operation and reason for saving at shutdown.
 `committed` counts observations, including skipped rows. `events` counts
 saved event records separately.
 An abrupt exit can lose uncommitted batches and these summaries.
+
+While the queue is busy, the target is one completed commit per second.
+`max_busy_gap_ms` measures the longest wait for a completed batch from the
+previous commit or the oldest queued item, whichever came later. Idle time
+is excluded. `late_commits` counts batches that exceeded one second.
+Check these after recording. Slow disks, lock contention and long pauses
+can still delay commits.
 
 Cancelling the recording task stops active probes, drains accepted results
 and marks the session interrupted. SQLite failures wake the recording and
@@ -444,5 +457,18 @@ uv run --locked mypy src
 uv run --locked pytest -m "not live and not browser"
 uv build --wheel --out-dir build-codex
 ```
+
+To repeat the two simulated days and the real-time commit checks locally, run
+
+```sh
+uv run --locked pytest -v tests/test_acceptance.py
+uv run --locked pytest -v tests/test_writer.py -k commit
+```
+
+The scheduler test puts eight targets under continuous contention. The
+recording test runs 24 simulated hours with hourly measurements and retries,
+then compares the original SQLite observations with an imported copy.
+The short real-time test checks that a second SQLite connection sees new
+commits while samples are still arriving.
 
 The wheel requires Pydantic 2.12 or later within major version 2. After installation, run `comon --help` or `comon demo`.

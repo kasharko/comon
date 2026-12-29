@@ -139,5 +139,9 @@ def connection(directory: Path) -> Iterator[tuple[sqlite3.Connection, bool]]:
             # A snapshot held by an exporter must not block the next commit.
             if owner and db.execute("PRAGMA journal_mode = WAL").fetchone()[0] != "wal":
                 raise RuntimeError("Recording requires SQLite write-ahead logging")
+            if owner:
+                # Spread checkpoint I/O over smaller commits. A pinned snapshot
+                # can still keep the WAL growing until its reader releases it.
+                db.execute("PRAGMA wal_autocheckpoint = 128")
             db.row_factory = sqlite3.Row
             yield db, owner

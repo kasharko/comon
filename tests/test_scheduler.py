@@ -303,3 +303,25 @@ class SchedulerTests(unittest.TestCase):
         scheduler = self.make(config.model_copy(update={"targets": targets}))
         self.clock.suspend(1000)
         self.assertEqual(sum(s.count for s in scheduler.advance().skipped), 32)
+
+    def test_expired_lookup_does_not_poison_next_waiting_occurrence(self):
+        scheduler = self.make(settings(names=True))
+        self.clock.advance(200)
+        first = scheduler.advance().starts[0]
+        self.clock.advance(4800)
+        step = scheduler.advance()
+        self.assertFalse(step.starts)
+        self.assertEqual(
+            [(s.operation.probe_id, s.scheduled_ms) for s in step.skipped], [("tcp", 0)]
+        )
+        self.clock.advance(200)
+        self.assertEqual(scheduler.advance().cancel, (first.id,))
+        scheduler.finish(first.id, success=False)
+        step = scheduler.advance()
+        self.assertFalse(step.skipped)
+        (lookup,) = step.starts
+        self.assertEqual(lookup.scheduled_ms, 5000)
+        scheduler.finish(lookup.id, addresses=("1.1.1.1",))
+        self.clock.advance(2000)
+        (tcp,) = scheduler.advance().starts
+        self.assertEqual((tcp.scheduled_ms, tcp.address), (5000, "1.1.1.1"))

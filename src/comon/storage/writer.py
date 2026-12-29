@@ -4,6 +4,7 @@ import asyncio
 from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from math import ceil
 from pathlib import Path
 from threading import Condition, Event, Thread
 from time import monotonic
@@ -23,6 +24,8 @@ class WriterStats:
     dropped: int
     failed: int
     events: int = 0
+    max_busy_gap_ms: int = 0
+    late_commits: int = 0
 
 
 class RecordingWriter:
@@ -55,6 +58,7 @@ class RecordingWriter:
         self._stopping = False
         self._error: Exception | None = None
         self._events = 0
+        self._max_busy_gap_ms = self._late_commits = 0
         self._pending = self._committed = self._dropped = self._failed = 0
 
     @property
@@ -66,6 +70,8 @@ class RecordingWriter:
                 self._dropped,
                 self._failed,
                 self._events,
+                self._max_busy_gap_ms,
+                self._late_commits,
             )
 
     def submit(self, observation: Observation) -> bool:
@@ -140,7 +146,7 @@ class RecordingWriter:
             await joined
             raise
 
-    def _next_batch(self) -> list[Observation | Suppression]:
+    def _next_batch(self) -> list[tuple[float, Observation | Suppression]]:
         with self._condition:
             while not self._stopping and len(self._queue) < self._batch_size:
                 timeout = None
@@ -150,7 +156,7 @@ class RecordingWriter:
                         break
                 self._condition.wait(timeout)
             count = min(self._batch_size, len(self._queue))
-            return [self._queue.popleft()[1] for _ in range(count)]
+            return [self._queue.popleft() for _ in range(count)]
 
     def _run(self) -> None:
         try:
@@ -160,9 +166,20 @@ class RecordingWriter:
                     store.limit_growth(limit)
                 store.create_session(self._metadata, self._config)
                 self._ready.set()
-                while batch := self._next_batch():
+                last_commit = 0.0
+                while queued := self._next_batch():
+                    batch = [item for _, item in queued]
                     store.save_batch(batch)
+                    # Idle time before the oldest queued item is not a missed commit.
+                    completed = monotonic()
+                    gap = completed - max(last_commit, queued[0][0])
+                    last_commit = completed
                     with self._condition:
+                        self._max_busy_gap_ms = max(
+                            self._max_busy_gap_ms, ceil(gap * 1000)
+                        )
+                        if gap > 1:
+                            self._late_commits += 1
                         for item in batch:
                             if isinstance(item, Suppression):
                                 self._events += 1

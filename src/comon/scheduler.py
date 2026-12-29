@@ -46,6 +46,7 @@ class _Slot:
     op: PlannedOperation
     due: int
     last_id: int = 0
+    starts: int = 0
     pending: int | None = None
     attempt: int = 1
     blocked: str = "dependency"
@@ -191,6 +192,9 @@ class Scheduler:
         self.observed_traffic_bytes += observed_bytes
         cancelled = work_id in self._cancelling or now >= work.deadline_ms
         self._cancelling.discard(work_id)
+        # Cleanup of an older attempt must not fail the next lookup.
+        if slot.pending is not None and slot.pending > work.scheduled_ms:
+            return False
         if (
             self._stopped
             or work.start_ms < self._resume_ms
@@ -337,13 +341,19 @@ class Scheduler:
             else:
                 wake = min(wake, work.deadline_ms)
 
-        # Least recently admitted first. Stable plan order breaks ties.
-        for slot in sorted(self._slots, key=lambda s: s.last_id):
-            if slot.pending is None:
+        # Earlier phases can be ready more often. Prioritize the least served
+        # share of each requested cadence, breaking ties by oldest start.
+        for slot in sorted(
+            self._slots, key=lambda s: (s.starts * s.op.interval_s, s.last_id)
+        ):
+            pending = slot.pending
+            if pending is None:
                 continue
             op = slot.op
             active = [w for w, _ in self._active.values()]
-            if any(w.operation == op for w in active):
+            # A release at an expired deadline overlaps work awaiting cleanup.
+            # Earlier releases can wait in their single slot until cleanup finishes.
+            if any(w.operation == op and pending >= w.deadline_ms for w in active):
                 skips.append(slot.skip("overlap"))
                 continue
             if any(
@@ -361,7 +371,7 @@ class Scheduler:
                         if lookup.failure:
                             skips.append(slot.skip(lookup.failure))
                             continue
-                        if lookup.completed != slot.pending:
+                        if lookup.completed != pending:
                             continue
                         address = lookup.addresses[
                             (slot.attempt - 1) % len(lookup.addresses)
@@ -386,9 +396,10 @@ class Scheduler:
                     self._cooldown[address] = now + 2000
             self._serial += 1
             slot.last_id = self._serial
+            slot.starts += 1
             deadline = min(now + op.timeout_ms, self._end)
             work = Dispatch(
-                self._serial, op, slot.pending, now, deadline, slot.attempt, address
+                self._serial, op, pending, now, deadline, slot.attempt, address
             )
             self._active[work.id] = (work, slot)
             starts.append(work)
