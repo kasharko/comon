@@ -154,6 +154,105 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(details["sequence"], missed.sequence)
         self.assertIsNone(details["retry_of_sequence"])
 
+    async def record_during_cleanup(self, cleanup_ms):
+        settings = self.remote(
+            duration_s=6,
+            targets=[{"id": "site", "host": "1.1.1.1", "families": [4]}],
+            probes=[
+                {"id": "demo", "interval_s": 4},
+                {"id": "tcp", "targets": ["site"], "interval_s": 5},
+            ],
+        )
+        entries = []
+
+        async def execute(work, result):
+            entries.append((work.operation.probe_id, self.clock.now_ms, work.start_ms))
+            if work.scheduled_ms == 4000:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    self.clock.advance(cleanup_ms)
+            result.outcome = Outcome.SUCCESS
+
+        report = await self.record(settings, execute=execute)
+        rows = self.read(report)
+        self.assertEqual(len(entries), sum(row.attempted for row in rows))
+        return entries, rows, self.events(report)
+
+    async def test_short_cleanup_refreshes_dispatch_time(self):
+        entries, rows, events = await self.record_during_cleanup(100)
+        self.assertEqual(entries[-1], ("tcp", 5100, 5100))
+        self.assertEqual(rows[-1].outcome, Outcome.SUCCESS)
+        self.assertEqual(rows[-1].timing.lateness_ms, 100)
+        self.assertEqual(events, [])
+
+    async def test_cleanup_past_end_skips_unstarted_work(self):
+        entries, rows, events = await self.record_during_cleanup(1200)
+        self.assertEqual(len(entries), 3)
+        self.assertEqual(rows[-2].outcome, Outcome.TIMEOUT)
+        self.assertEqual(rows[-1].probe_id, "tcp")
+        self.assertEqual(rows[-1].outcome, Outcome.SKIPPED)
+        self.assertFalse(rows[-1].attempted)
+        (event,) = events
+        self.assertEqual(event["details"]["reason"], "missed_deadline")
+        self.assertEqual(event["details"]["sequence"], rows[-1].sequence)
+
+    async def test_deadline_before_executor_entry_is_a_skip(self):
+        settings = self.remote(
+            duration_s=1,
+            targets=[{"id": "site", "host": "1.1.1.1", "families": [4]}],
+            probes=[
+                {"id": "demo", "timeout_ms": 100},
+                {"id": "tcp", "targets": ["site"], "timeout_ms": 100},
+            ],
+        )
+        entries = []
+
+        async def execute(work, result):
+            entries.append(work.operation.probe_id)
+            self.clock.advance(100)
+            result.outcome = Outcome.SUCCESS
+
+        report = await self.record(settings, execute=execute)
+        self.assertEqual(len(entries), 1)
+        ran, missed = self.read(report)
+        self.assertEqual(ran.probe_id, entries[0])
+        self.assertEqual(ran.outcome, Outcome.TIMEOUT)
+        self.assertEqual(ran.timing.duration_ms, 100)
+        self.assertEqual(missed.outcome, Outcome.SKIPPED)
+        self.assertIsNone(missed.timing.start_utc)
+        self.assertIsNone(missed.timing.duration_ms)
+        (event,) = self.events(report)
+        self.assertEqual(event["details"]["sequence"], missed.sequence)
+
+    async def test_delayed_processing_preserves_success_and_duration(self):
+        async def execute(work, result):
+            self.clock.advance(10)
+            result.outcome = Outcome.SUCCESS
+            asyncio.get_running_loop().call_soon(self.clock.advance, 110)
+
+        report = await self.record(
+            config(timeout_ms=100, max_attempts=2), execute=execute
+        )
+        (row,) = self.read(report)
+        self.assertEqual(row.outcome, Outcome.SUCCESS)
+        self.assertEqual(row.timing.duration_ms, 10)
+        self.assertEqual(row.timing.finish_utc.microsecond, 10000)
+
+    async def test_delayed_processing_keeps_on_time_resolution(self):
+        async def execute(work, result):
+            if work.operation.probe_id == "resolve":
+                self.clock.advance(4900)
+                result.addresses = ("1.1.1.1",)
+                asyncio.get_running_loop().call_soon(self.clock.advance, 200)
+            result.outcome = Outcome.SUCCESS
+
+        report = await self.record(self.remote(), execute=execute)
+        (row,) = self.read(report)
+        self.assertEqual(row.outcome, Outcome.SUCCESS)
+        self.assertEqual(str(row.connection.selected_ip), "1.1.1.1")
+        self.assertEqual(row.timing.lateness_ms, 5100)
+
     async def test_rejected_parent_never_retried(self):
         attempts = []
 

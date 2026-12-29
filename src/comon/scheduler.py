@@ -177,8 +177,9 @@ class Scheduler:
         observed_bytes: int = 0,
         retry: bool = False,
         success: bool = True,
+        completed_at: Reading | None = None,
     ) -> bool:
-        """Acknowledge resource cleanup. Return whether a retry was queued."""
+        """Acknowledge cleanup. Only the attempt deadline uses executor completion."""
         if type(observed_bytes) is not int or observed_bytes < 0:
             raise ValueError("Invalid byte count")
         work, slot = self._active.pop(work_id)
@@ -190,7 +191,8 @@ class Scheduler:
             self._charges.append((now, 0, excess))
             self._excess += excess
         self.observed_traffic_bytes += observed_bytes
-        cancelled = work_id in self._cancelling or now >= work.deadline_ms
+        completed_ms = self.elapsed(completed_at) if completed_at is not None else now
+        cancelled = work_id in self._cancelling or completed_ms >= work.deadline_ms
         self._cancelling.discard(work_id)
         # Cleanup of an older attempt must not fail the next lookup.
         if slot.pending is not None and slot.pending > work.scheduled_ms:
@@ -356,6 +358,10 @@ class Scheduler:
             if any(w.operation == op and pending >= w.deadline_ms for w in active):
                 skips.append(slot.skip("overlap"))
                 continue
+            # Cleanup may outlast a pending release. Recheck time and capacity
+            # after acknowledgement before reserving any new starts.
+            if cancel:
+                continue
             if any(
                 w.operation.probe_id == op.probe_id
                 and w.operation.target_id == op.target_id
@@ -405,5 +411,5 @@ class Scheduler:
             starts.append(work)
             slot.pending = None
             wake = min(wake, deadline)
-        self._next_wake = wake
+        self._next_wake = now if cancel else wake
         return Decision(tuple(starts), tuple(cancel), tuple(skips), wake - now)

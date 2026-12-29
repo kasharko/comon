@@ -161,8 +161,12 @@ retries. Shortening a run cannot fix its sustained start rate.
 `Scheduler.advance()` returns work to start, IDs to cancel, skipped operations
 with reasons and counts, and the delay until the next decision. Call it again
 on completion or when the delay expires. Call `finish()` once per start, after
-cleanup, including for cancellations. The scheduler opens no sockets and
-starts no timers or database writes.
+cleanup, including for cancellations. A decision requesting cancellation
+defers new starts. Acknowledge cleanup, then call `advance()` again immediately
+unless the run has ended. If processing a result late, pass the executor's
+final clock reading as `finish(..., completed_at=reading)` for deadline checks.
+Capacity stays occupied until acknowledgement. The scheduler opens no sockets
+and starts no timers or database writes.
 
 Remote work shares four slots. Specifying `control_targets` reserves one for
 controls. When eligible operations compete, the scheduler favors the one
@@ -315,6 +319,10 @@ Expect three successes one second apart on an idle machine. The demo
 simulates 10 ms to connect and 30 ms total. Actual elapsed time can vary.
 The service checks the plan before opening a session. TCP and lookup work
 require an explicitly supplied synthetic executor. No live adapter is enabled.
+
+The recorder measures duration from executor entry to exit. A delay in
+processing a finished result cannot turn an on-time success into a timeout.
+Work that expires before executor entry is skipped.
 
 A probe updates its `ProbeResult` as stages finish. Timeouts keep partial
 values and can retry within the configured attempt count. Other failures

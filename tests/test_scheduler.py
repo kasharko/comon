@@ -148,6 +148,32 @@ class SchedulerTests(unittest.TestCase):
         scheduler.finish(work.id)
         self.assertEqual(scheduler.in_flight, 0)
 
+    def test_cleanup_defers_reservations_until_next_decision(self):
+        config = settings(local=True, duration=6)
+        probes = tuple(
+            p.model_copy(update={"interval_s": 4}) if p.id == "demo" else p
+            for p in config.probes
+        )
+        scheduler = self.make(config.model_copy(update={"probes": probes}))
+        for work in scheduler.advance().starts:
+            scheduler.finish(work.id)
+        self.clock.advance(4000)
+        (demo,) = scheduler.advance().starts
+        reserved = scheduler.reserved_database_bytes
+        self.clock.advance(1000)
+        step = scheduler.advance()
+        self.assertEqual(step.cancel, (demo.id,))
+        self.assertFalse(step.starts)
+        self.assertEqual(scheduler.in_flight, 1)
+        self.assertEqual(scheduler.reserved_database_bytes, reserved)
+        self.assertEqual(scheduler.estimated_traffic_bytes, 1024)
+        self.clock.advance(1200)
+        scheduler.finish(demo.id, success=False)
+        (skip,) = scheduler.advance().skipped
+        self.assertEqual(skip.reason, "missed_deadline")
+        self.assertEqual(scheduler.in_flight, 0)
+        self.assertEqual(scheduler.estimated_traffic_bytes, 1024)
+
     def test_stop_and_duration_bound(self):
         scheduler = self.make(settings(duration=1))
         work = scheduler.advance().starts[0]
