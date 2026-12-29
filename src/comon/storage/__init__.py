@@ -10,6 +10,7 @@ from itertools import groupby
 from pathlib import Path
 from uuid import UUID
 
+from ..configuration import parse_configuration
 from ..interchange import MAX_RECORD_BYTES, decode_observation, encode_observation
 from ..observations import (
     Connection,
@@ -18,6 +19,7 @@ from ..observations import (
     SessionMetadata,
     configuration_hash,
 )
+from ..probes import REGISTRY
 from ..timing import Timing
 from ._database import check_space, connection
 
@@ -72,6 +74,7 @@ class RecordingStore:
         self._directory = directory
         self._owner = owner
         self._ceiling: int | None = None
+        self._retention: dict[UUID, dict[str, tuple[str, ...]]] = {}
 
     def _database_bytes(self) -> int:
         # Page count includes the current transaction, even before a WAL checkpoint.
@@ -112,6 +115,18 @@ class RecordingStore:
         if configuration_hash(config) != metadata.config_hash:
             raise ValueError("Configuration differs from session settings")
         settings = json.dumps(config, allow_nan=False)
+        # Only versioned local sessions have a retention policy in their snapshot.
+        retention = None
+        if "schema_version" in config:
+            recording = parse_configuration(settings)
+            retention = {
+                probe.id: tuple(
+                    metric.id
+                    for metric in REGISTRY[probe.id].metrics
+                    if metric.id in probe.retain
+                )
+                for probe in recording.probes
+            }
         self._before_write(len(settings))
         with self._db:
             self._insert_session(metadata)
@@ -121,6 +136,8 @@ class RecordingStore:
             )
 
             self._check_growth()
+        if retention is not None:
+            self._retention[metadata.session_id] = retention
 
     def _insert_session(self, metadata: SessionMetadata) -> None:
         self._db.execute(
@@ -150,6 +167,11 @@ class RecordingStore:
             "status": "recording",
         }:
             raise ValueError("Unknown or inconsistent session")
+        retention = self._retention.get(observation.session.session_id)
+        if retention is not None:
+            actual = tuple(metric.id for metric in observation.metrics)
+            if actual != retention.get(observation.probe_id):
+                raise ValueError("Metrics differ from session retention settings")
         if self._db.execute(
             "SELECT 1 FROM attempts WHERE session_id=? AND sequence>=? LIMIT 1",
             (key, observation.sequence),

@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import unittest
@@ -8,11 +9,14 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from uuid import UUID
 
+from comon.configuration import parse_configuration
 from comon.interchange import decode_observation
 from comon.observations import Arm, Connection, Outcome, Session, Stage
 from comon.probes import REGISTRY
 from comon.storage import open_store
 from comon.storage._database import _check_private
+from comon.storage.export import export_session
+from comon.storage.importer import import_session
 from comon.timing import FakeClock, Timing
 
 
@@ -91,6 +95,54 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(
                 list(store.observations(self.session.session_id)), [self.first]
             )
+
+    def selective_session(self, store, retain):
+        config = parse_configuration(
+            json.dumps(
+                {"schema_version": "1.0", "probes": [{"id": "demo", "retain": retain}]}
+            )
+        )
+        session = Session(self.session.device_id, config, synthetic=True)
+        store.create_session(session.metadata, config.snapshot())
+        return replace(
+            self.first,
+            session=session.metadata,
+            metrics=tuple(m for m in self.first.metrics if m.id in retain),
+        )
+
+    def test_retention_rejects_excluded_metric_on_first_write(self) -> None:
+        with open_store(self.directory) as store:
+            empty = self.selective_session(store, [])
+            other = self.selective_session(store, ["demo.connect"])
+            store.save(other)
+            with self.assertRaisesRegex(ValueError, "retention"):
+                store.save(replace(empty, metrics=other.metrics))
+            store.save(empty)
+            for sample in (empty, other):
+                self.assertEqual(
+                    list(store.observations(sample.session.session_id)), [sample]
+                )
+
+    def test_retention_mismatch_rolls_back_batch_and_preserves_null(self) -> None:
+        for metrics in ((), self.first.metrics, self.first.metrics[:1]):
+            with self.subTest(metrics=metrics), TemporaryDirectory() as temp:
+                root = Path(temp)
+                with open_store(root / "source") as store:
+                    first = self.selective_session(store, ["demo.total"])
+                    self.assertEqual(first.values, {"demo.total": None})
+                    key = first.session.session_id
+                    store.save(first)
+                    second = replace(first, sequence=2)
+                    invalid = replace(first, sequence=3, metrics=metrics)
+                    with self.assertRaisesRegex(ValueError, "retention"):
+                        store.save_batch([second, invalid])
+                    self.assertEqual(list(store.observations(key)), [first])
+                    store.save(second)
+
+                export_session(root / "source", key, root / "bundle")
+                self.assertEqual(import_session(root / "bundle", root / "copy"), key)
+                with open_store(root / "copy") as store:
+                    self.assertEqual(list(store.observations(key)), [first, second])
 
     def test_partial_write_rolls_back(self) -> None:
         with open_store(self.directory) as store:

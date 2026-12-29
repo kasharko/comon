@@ -250,6 +250,12 @@ Both use UTC timestamps ending in `Z`, explicit
 `null` for missing values and a 64 KiB limit per UTF-8 record. Unknown
 versions are rejected. See the [synthetic example](tests/fixtures/observation-v1.json).
 
+For local sessions with a versioned configuration, SQLite writes require
+exactly the retained metrics for each enabled probe, in registry order.
+A mismatch on any observation rolls back the entire batch. Imported copies
+omit the configuration snapshot, so import checks that each probe's retained
+metric IDs stay consistent across observations.
+
 ## Save and inspect a synthetic measurement
 
 The storage API uses a private application directory. Linux requires
