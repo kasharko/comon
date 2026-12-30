@@ -51,6 +51,7 @@ class _Slot:
     last_id: int = 0
     starts: int = 0
     pending: int | None = None
+    queued_ms: int = 0
     attempt: int = 1
     blocked: str = "dependency"
     completed: int | None = None
@@ -222,6 +223,7 @@ class Scheduler:
         if retry and work.attempt < slot.op.attempts_per_start:
             slot.attempt += 1
             slot.pending = work.scheduled_ms
+            slot.queued_ms = now
             slot.anchor = work.anchor
             return True
         if cancelled:
@@ -262,12 +264,23 @@ class Scheduler:
             slot.due += interval * missed
         if slot.due <= now and slot.due < self._end:
             slot.pending = slot.due
+            slot.queued_ms = now
             slot.anchor = self._previous
             slot.due += interval
             slot.attempt = 1
             slot.failure = None
             slot.addresses = ()
             slot.blocked = "dependency"
+
+    def _missed_wake(self, slot: _Slot, now: int) -> bool:
+        # A retry keeps its original schedule but only starts waiting at cleanup
+        # acknowledgement. Its consumer must wait for the same lookup occurrence.
+        wake = max(self._next_wake, slot.queued_ms)
+        if "resolve" in slot.op.dependencies:
+            lookup = self._lookups[slot.op.target_id, slot.op.family]
+            if lookup.pending == slot.pending:
+                wake = max(wake, lookup.queued_ms)
+        return now > wake + _LATE_MS
 
     def _reserve(self, op: PlannedOperation, now: int) -> str | None:
         traffic, storage = attempt_cost(op)
@@ -352,11 +365,7 @@ class Scheduler:
         # Project newly due times from the last reading before this wake.
         # A jump during the wait must not rewrite the scheduled UTC.
         for slot in self._slots:
-            if (
-                not slept
-                and now > self._next_wake + _LATE_MS
-                and slot.pending is not None
-            ):
+            if not slept and slot.pending is not None and self._missed_wake(slot, now):
                 skips.append(slot.skip("missed_deadline"))
             self._release(slot, now, slept, skips)
         self._previous = reading

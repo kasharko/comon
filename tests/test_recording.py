@@ -119,6 +119,31 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.retry_of_sequence, first.sequence)
         self.assertEqual(second.timing.scheduled_utc, first.timing.scheduled_utc)
 
+    async def test_retry_after_timeout_cleanup_keeps_original_attempt(self):
+        async def execute(work, result):
+            if work.attempt == 1:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    self.clock.advance(cleanup_ms)
+            result.outcome = Outcome.SUCCESS
+
+        for cleanup_ms in (249, 250, 251):
+            with self.subTest(cleanup_ms=cleanup_ms):
+                scheduled = self.clock.read().utc
+                report = await self.record(
+                    config(max_attempts=2, timeout_ms=100), execute=execute
+                )
+                self.assertEqual(report.stats.events, 0)
+                first, retry = self.read(report)
+                self.assertEqual(first.outcome, Outcome.TIMEOUT)
+                self.assertEqual(retry.outcome, Outcome.SUCCESS)
+                self.assertEqual(retry.attempt, 2)
+                self.assertEqual(retry.retry_of_sequence, first.sequence)
+                self.assertEqual(first.timing.scheduled_utc, scheduled)
+                self.assertEqual(retry.timing.scheduled_utc, scheduled)
+                self.assertEqual(retry.timing.lateness_ms, 100 + cleanup_ms)
+
     async def record_overlapping_retry(self, delay_ms):
         async def execute(work, result):
             await asyncio.Event().wait()

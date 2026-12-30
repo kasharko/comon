@@ -337,6 +337,85 @@ class SchedulerTests(unittest.TestCase):
         scheduler.finish(first.id, retry=True)
         self.assertEqual(scheduler.advance().starts[0].attempt, 2)
 
+    def test_slow_cleanup_preserves_retry_but_drops_stale_release(self):
+        scheduler = self.make(settings(interval=10, attempts=2, local=True))
+        demo, tcp = scheduler.advance().starts
+        scheduler.finish(demo.id)
+        for _ in range(4):
+            self.clock.advance(1000)
+            (demo,) = scheduler.advance().starts
+            scheduler.finish(demo.id)
+        self.clock.advance(1000)
+        self.assertEqual(scheduler.advance().cancel, (tcp.id,))
+        self.clock.advance(251)
+        self.assertTrue(scheduler.finish(tcp.id, retry=True))
+        step = scheduler.advance()
+        (skip,) = step.skipped
+        self.assertEqual(skip.operation.probe_id, "demo")
+        self.assertEqual((skip.scheduled_ms, skip.reason), (5000, "missed_deadline"))
+        (retry,) = step.starts
+        self.assertEqual(retry.operation, tcp.operation)
+        self.assertEqual(
+            (retry.scheduled_ms, retry.start_ms, retry.attempt), (0, 5251, 2)
+        )
+        scheduler.finish(retry.id)
+        self.assertEqual(scheduler.advance().delay_ms, 749)
+
+    def test_lookup_retry_does_not_lose_its_waiting_consumer_during_cleanup(self):
+        scheduler = self.make(settings(names=True, interval=20, attempts=2))
+        (lookup,) = scheduler.advance().starts
+        self.clock.advance(5000)
+        self.assertEqual(scheduler.advance().cancel, (lookup.id,))
+        self.clock.advance(251)
+        self.assertTrue(scheduler.finish(lookup.id, retry=True))
+        step = scheduler.advance()
+        self.assertFalse(step.skipped)
+        (retry,) = step.starts
+        self.assertEqual((retry.operation, retry.attempt), (lookup.operation, 2))
+
+    def test_cleanup_cannot_retry_past_end_or_next_release(self):
+        for duration in (8, 20):
+            with self.subTest(duration=duration):
+                scheduler = self.make(
+                    settings(interval=10, attempts=2, duration=duration)
+                )
+                (first,) = scheduler.advance().starts
+                self.clock.advance(5000)
+                self.assertEqual(scheduler.advance().cancel, (first.id,))
+                self.clock.advance(5100)
+                self.assertFalse(scheduler.finish(first.id, retry=True))
+                step = scheduler.advance()
+                if duration == 8:
+                    self.assertFalse(step.starts)
+                    self.assertIsNone(step.delay_ms)
+                else:
+                    (following,) = step.starts
+                    self.assertEqual(
+                        (following.scheduled_ms, following.attempt), (10000, 1)
+                    )
+
+    def test_retry_after_cleanup_still_checks_limits_and_late_wakes(self):
+        one = estimate_resources(settings(duration=5), DISK).conservative
+        for reason, limits in (
+            ("daily_traffic", {"daily_traffic_bytes": one.traffic_bytes}),
+            ("recording_limit", {"recording_limit_bytes": one.database_bytes}),
+            ("missed_deadline", {}),
+        ):
+            with self.subTest(reason=reason):
+                scheduler = self.make(settings(interval=10, attempts=2, **limits))
+                (first,) = scheduler.advance().starts
+                self.clock.advance(5000)
+                self.assertEqual(scheduler.advance().cancel, (first.id,))
+                self.clock.advance(251)
+                self.assertTrue(scheduler.finish(first.id, retry=True))
+                if reason == "missed_deadline":
+                    self.clock.advance(251)
+                step = scheduler.advance()
+                self.assertFalse(step.starts)
+                self.assertEqual([skip.reason for skip in step.skipped], [reason])
+                self.assertEqual(scheduler.estimated_traffic_bytes, one.traffic_bytes)
+                self.assertEqual(scheduler.reserved_database_bytes, one.database_bytes)
+
     def test_refuse_excessive_rate_with_alternative(self):
         for config in [settings(6), settings(names=True, attempts=2)]:
             with self.assertRaisesRegex(ValueError, "interval"):

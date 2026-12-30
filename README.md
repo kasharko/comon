@@ -211,9 +211,12 @@ are queued, wait for them to reach disk before refreshing. The recording
 limit always counts estimated growth over the entire run. The built-in
 recorder uses the initial reading and SQLite checks actual space before writes.
 
-A missed wake by more than 250 ms drops stale work. Reported sleep counts
-toward the run duration and cancels outstanding work. The next measurement
-keeps its original schedule.
+A missed wake by more than 250 ms drops stale work. A retry keeps the original
+scheduled time, but its wait in the queue begins when cleanup is acknowledged.
+The same rule applies to a measurement waiting for that lookup retry. Cleanup
+still counts toward the recording duration and the next scheduled release.
+Reported sleep counts toward the run duration and cancels outstanding work.
+The next measurement keeps its original schedule.
 
 Try a 16-second sleep just after the first measurement at a five-second
 interval. Expect three skipped measurements and 4,000 ms until the next start.
