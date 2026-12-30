@@ -272,15 +272,17 @@ class Scheduler:
             slot.addresses = ()
             slot.blocked = "dependency"
 
-    def _missed_wake(self, slot: _Slot, now: int) -> bool:
+    def _pending_suppression(self, slot: _Slot, now: int) -> str | None:
         # A retry keeps its original schedule but only starts waiting at cleanup
         # acknowledgement. Its consumer must wait for the same lookup occurrence.
         wake = max(self._next_wake, slot.queued_ms)
         if "resolve" in slot.op.dependencies:
             lookup = self._lookups[slot.op.target_id, slot.op.family]
+            if lookup.failure:
+                return lookup.failure
             if lookup.pending == slot.pending:
                 wake = max(wake, lookup.queued_ms)
-        return now > wake + _LATE_MS
+        return "missed_deadline" if now > wake + _LATE_MS else None
 
     def _reserve(self, op: PlannedOperation, now: int) -> str | None:
         traffic, storage = attempt_cost(op)
@@ -362,11 +364,17 @@ class Scheduler:
 
         starts = []
         skips: list[Skipped] = []
+        # Consume failures while the lookup and consumer still share a release.
+        # Rolling the lookup forward clears its failure for the next occurrence.
+        if not slept:
+            for slot in self._slots:
+                if slot.pending is not None:
+                    reason = self._pending_suppression(slot, now)
+                    if reason:
+                        skips.append(slot.skip(reason))
         # Project newly due times from the last reading before this wake.
         # A jump during the wait must not rewrite the scheduled UTC.
         for slot in self._slots:
-            if not slept and slot.pending is not None and self._missed_wake(slot, now):
-                skips.append(slot.skip("missed_deadline"))
             self._release(slot, now, slept, skips)
         self._previous = reading
         if now >= self._end:

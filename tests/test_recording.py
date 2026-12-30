@@ -676,6 +676,108 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(following.timing.scheduled_utc, due - timedelta(seconds=57))
         self.assertFalse(following.timing.flags)
 
+    async def record_lookup_retry(self, *, exhaust=False):
+        calls = []
+
+        async def execute(work, result):
+            probe = work.operation.probe_id
+            calls.append((probe, work.attempt, self.clock.now_ms, work.address))
+            if probe == "resolve":
+                if work.attempt == 1 or exhaust:
+                    result.addresses = ("8.8.8.8",)
+                    try:
+                        await asyncio.Event().wait()
+                    finally:
+                        self.clock.advance(251)
+                result.addresses = ("1.1.1.1",)
+            result.outcome = Outcome.SUCCESS
+
+        report = await self.record(self.remote(duration_s=12), execute=execute)
+        (sample,) = self.read(report)
+        return calls, sample, self.events(report)
+
+    async def test_lookup_retry_releases_tcp_once_after_cleanup(self):
+        scheduled = self.clock.read().utc
+        calls, tcp, events = await self.record_lookup_retry()
+        self.assertEqual(
+            calls,
+            [
+                ("resolve", 1, 0, None),
+                ("resolve", 2, 5251, None),
+                ("tcp", 1, 7251, "1.1.1.1"),
+            ],
+        )
+        self.assertEqual(tcp.outcome, Outcome.SUCCESS)
+        self.assertEqual(tcp.timing.scheduled_utc, scheduled)
+        self.assertEqual(tcp.timing.lateness_ms, 7251)
+        self.assertIsNone(tcp.retry_of_sequence)
+        self.assertEqual(events, [])
+
+    async def test_exhausted_lookup_keeps_timeout_reason_after_cleanup(self):
+        calls, tcp, events = await self.record_lookup_retry(exhaust=True)
+        self.assertEqual(calls, [("resolve", 1, 0, None), ("resolve", 2, 5251, None)])
+        self.assertEqual(tcp.outcome, Outcome.SKIPPED)
+        self.assertFalse(tcp.attempted)
+        (event,) = events
+        self.assertEqual(event["details"]["reason"], "dependency_timeout")
+        self.assertEqual(event["details"]["sequence"], tcp.sequence)
+
+    async def test_cancel_recording_during_lookup_cleanup(self):
+        cleaning = asyncio.Event()
+        calls = []
+
+        async def execute(work, result):
+            calls.append(work.operation.probe_id)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                result.addresses = ("1.1.1.1",)
+                result.retry = True
+                cleaning.set()
+                await asyncio.Event().wait()
+
+        task = asyncio.create_task(self.record(self.remote(), execute=execute))
+        await asyncio.wait_for(cleaning.wait(), 3)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(calls, ["resolve"])
+        with closing(sqlite3.connect(self.directory / "recordings.sqlite3")) as db:
+            self.assertEqual(
+                db.execute("SELECT status FROM sessions").fetchall(), [("interrupted",)]
+            )
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM attempts").fetchone(), (0,)
+            )
+
+    async def test_invalid_ipv4_lookup_retry_does_not_affect_ipv6(self):
+        settings = self.remote(
+            targets=[{"id": "site", "host": "a.example.com", "families": [4, 6]}]
+        )
+        lookups, connections = [], []
+        ipv6 = "2606:4700:4700::1111"
+
+        async def execute(work, result):
+            family = work.operation.family
+            if work.operation.probe_id == "resolve":
+                lookups.append((family, work.attempt))
+                if family == 4 and work.attempt == 1:
+                    raise TimeoutError
+                result.addresses = (ipv6,)
+            else:
+                connections.append((family, work.address, work.scheduled_ms))
+            result.outcome = Outcome.SUCCESS
+
+        report = await self.record(settings, execute=execute)
+        self.assertCountEqual(lookups, [(4, 1), (4, 2), (6, 1)])
+        self.assertEqual(connections, [(6, ipv6, 100)])
+        rows = {row.connection.family: row for row in self.read(report)}
+        self.assertEqual(rows[6].outcome, Outcome.SUCCESS)
+        self.assertEqual(rows[4].outcome, Outcome.SKIPPED)
+        (event,) = self.events(report)
+        self.assertEqual(event["details"]["reason"], "invalid_resolution")
+        self.assertEqual(event["details"]["sequence"], rows[4].sequence)
+
     async def test_synthetic_resolution_and_retry_select_exact_addresses(self):
         async def execute(work, result):
             if work.operation.probe_id == "resolve":

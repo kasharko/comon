@@ -494,6 +494,65 @@ class SchedulerTests(unittest.TestCase):
         self.clock.suspend(1000)
         self.assertEqual(sum(s.count for s in scheduler.advance().skipped), 32)
 
+    def test_stop_during_lookup_cleanup_rejects_answer_and_retry(self):
+        scheduler = self.make(settings(names=True, interval=20, attempts=2))
+        (lookup,) = scheduler.advance().starts
+        self.clock.advance(5000)
+        self.assertEqual(scheduler.advance().cancel, (lookup.id,))
+        self.clock.advance(251)
+        self.assertEqual(scheduler.cancel(), ())
+        self.assertFalse(
+            scheduler.finish(lookup.id, addresses=("1.1.1.1",), retry=True)
+        )
+        self.assertEqual(scheduler.in_flight, 0)
+        step = scheduler.advance()
+        self.assertFalse(step.starts)
+        self.assertIsNone(step.delay_ms)
+
+    def test_lookup_result_after_recording_end_cannot_release_tcp(self):
+        scheduler = self.make(settings(names=True, interval=20, duration=3))
+        (lookup,) = scheduler.advance().starts
+        self.clock.advance(3001)
+        scheduler.finish(lookup.id, addresses=("1.1.1.1",))
+        step = scheduler.advance()
+        self.assertFalse(step.starts)
+        self.assertIsNone(step.delay_ms)
+        (skip,) = step.skipped
+        self.assertEqual((skip.operation.probe_id, skip.scheduled_ms), ("tcp", 0))
+        self.assertEqual(skip.reason, "dependency_timeout")
+
+    def test_failed_lookup_reason_belongs_only_to_previous_release(self):
+        scheduler = self.make(settings(names=True))
+        (old,) = scheduler.advance().starts
+        self.clock.advance(4999)
+        scheduler.finish(old.id, success=False)
+        self.clock.advance(1)
+        step = scheduler.advance()
+        (skip,) = step.skipped
+        self.assertEqual((skip.scheduled_ms, skip.reason), (0, "dependency_failed"))
+        (current,) = step.starts
+        scheduler.finish(current.id, addresses=("1.1.1.1",))
+        self.clock.advance(2000)
+        (tcp,) = scheduler.advance().starts
+        self.assertEqual((tcp.scheduled_ms, tcp.address), (5000, "1.1.1.1"))
+
+    def test_previous_lookup_answer_cannot_authorize_new_release(self):
+        scheduler = self.make(settings(names=True))
+        self.clock.advance(200)
+        (old,) = scheduler.advance().starts
+        self.clock.advance(4800)
+        self.assertFalse(scheduler.advance().starts)
+        self.clock.advance(100)
+        scheduler.finish(old.id, addresses=("8.8.8.8",))
+        (current,) = scheduler.advance().starts
+        self.assertEqual(
+            (current.operation.probe_id, current.scheduled_ms), ("resolve", 5000)
+        )
+        scheduler.finish(current.id, addresses=("1.1.1.1",))
+        self.clock.advance(2000)
+        (tcp,) = scheduler.advance().starts
+        self.assertEqual((tcp.scheduled_ms, tcp.address), (5000, "1.1.1.1"))
+
     def test_expired_lookup_does_not_poison_next_waiting_occurrence(self):
         scheduler = self.make(settings(names=True))
         self.clock.advance(200)
