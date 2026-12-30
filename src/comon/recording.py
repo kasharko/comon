@@ -86,6 +86,10 @@ class _Recording:
         self.clock = clock
         self.execute = execute
         self.sleep_ms = sleep_ms
+        owner = asyncio.current_task()
+        assert owner is not None
+        self._owner = owner
+        self._initial_cancellations = owner.cancelling()
         self.active: dict[int, _Attempt] = {}
         self.waiting_parents: dict[tuple[PlannedOperation, int], Observation] = {}
 
@@ -129,6 +133,9 @@ class _Recording:
         )
 
     async def _execute(self, work: Dispatch) -> _Execution | Skipped:
+        # A queued child can run before the owner processes its CancelledError.
+        if self._owner.cancelling() > self._initial_cancellations:
+            return Skipped(work.operation, work.scheduled_ms, "cancelled", work.anchor)
         start = self.clock()
         # The scheduler discards pending releases on suspend, so the anchor
         # and dispatch share a suspend counter. Check it before the deadline.
@@ -326,6 +333,8 @@ async def run_recording(
         config.snapshot(),
         execution=(clock().utc, execution),
     ) as writer:
+        # Deliver cancellation queued during startup before admitting any work.
+        await asyncio.sleep(0)
         scheduler = Scheduler(config, clock, disk=disk, control_targets=controls)
         recording = _Recording(
             session, writer, scheduler, clock, execute or demo, sleep_ms

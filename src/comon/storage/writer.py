@@ -145,11 +145,17 @@ class RecordingWriter:
             self._condition.notify()
         # Cancellation must not release the caller while SQLite is still closing.
         joined = asyncio.create_task(asyncio.to_thread(self._thread.join))
-        try:
-            await asyncio.shield(joined)
-        except asyncio.CancelledError:
-            await joined
-            raise
+        cancelled = None
+        while not joined.done():
+            try:
+                await asyncio.shield(joined)
+            except asyncio.CancelledError as exc:
+                # Keep the join shielded even if the caller cancels again.
+                self._interrupted = True
+                cancelled = exc
+        joined.result()
+        if cancelled is not None:
+            raise cancelled
 
     def _next_batch(self) -> list[tuple[float, Observation | Suppression]]:
         with self._condition:

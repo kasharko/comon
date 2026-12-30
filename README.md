@@ -410,9 +410,11 @@ is excluded. `late_commits` counts batches that exceeded one second.
 Check these after recording. Slow disks, lock contention and long pauses
 can still delay commits.
 
-Cancelling the recording task stops active probes, drains accepted results
-and marks the session interrupted. SQLite failures wake the recording and
-propagate to the caller. The writer rolls back a batch if SQLite page growth
+Cancelling the recording task prevents queued probes from starting, stops
+active probes and drains accepted results. Cancellation during the final
+drain also marks the session interrupted. The recorder waits for the writer
+thread to exit even after repeated cancellation. SQLite failures wake the
+recording and propagate to the caller. The writer rolls back a batch if SQLite page growth
 exceeds the recording limit. WAL space is budgeted separately. Estimates
 allow 256 database bytes and 512 export bytes per possible suppression event
 before the storage margin, including setup operations. The preview also

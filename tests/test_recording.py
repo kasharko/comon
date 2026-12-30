@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sqlite3
+import threading
 import unittest
 from contextlib import closing
 from datetime import timedelta
@@ -13,6 +14,7 @@ from comon.budgets import DiskSpace, estimate_resources, preview_recording
 from comon.configuration import parse_configuration
 from comon.observations import Outcome, Stage
 from comon.recording import run_recording
+from comon.scheduler import Scheduler
 from comon.storage import RecordingStore, open_store
 from comon.storage._database import prepare_directory
 from comon.storage.export import export_session
@@ -372,6 +374,157 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event["details"]["count"], 2)
         self.assertEqual(event["details"]["sequence"], gap.sequence)
 
+    def assert_stopped(self):
+        self.assertEqual(asyncio.all_tasks(), {asyncio.current_task()})
+        self.assertNotIn("comon-sqlite", [t.name for t in threading.enumerate()])
+
+    def interrupted_attempts(self):
+        self.assert_stopped()
+        # Inspect before opening a store can recover an unfinished session.
+        with closing(sqlite3.connect(self.directory / "recordings.sqlite3")) as db:
+            self.assertEqual(
+                db.execute("SELECT status FROM sessions").fetchall(), [("interrupted",)]
+            )
+            return db.execute(
+                "SELECT probe_id, outcome, last_stage FROM attempts ORDER BY sequence"
+            ).fetchall()
+
+    async def test_cancel_during_preparation_never_opens_writer(self):
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def delayed_id(directory):
+            started.set()
+            try:
+                if not release.wait(5):
+                    raise TimeoutError
+                return UUID(int=1)
+            finally:
+                finished.set()
+
+        with patch("comon.recording.installation_id", delayed_id):
+            task = asyncio.create_task(self.record(config()))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                task.cancel()
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertTrue(await asyncio.to_thread(finished.wait, 3))
+        self.assert_stopped()
+        self.assertFalse((self.directory / "recordings.sqlite3").exists())
+
+    async def test_cancel_after_session_creation_before_first_dispatch(self):
+        enter = RecordingWriter.__aenter__
+
+        async def cancel_when_ready(writer):
+            ready = await enter(writer)
+            asyncio.get_running_loop().call_soon(task.cancel)
+            return ready
+
+        with patch.object(RecordingWriter, "__aenter__", cancel_when_ready):
+            task = asyncio.create_task(self.record(config()))
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(self.interrupted_attempts(), [])
+
+    async def test_cancel_between_dispatch_and_executor_entry(self):
+        advance = Scheduler.advance
+        entries = []
+
+        def cancel_on_dispatch(scheduler):
+            decision = advance(scheduler)
+            if decision.starts:
+                asyncio.get_running_loop().call_soon(task.cancel)
+            return decision
+
+        async def execute(work, result):
+            entries.append(work.id)
+            result.outcome = Outcome.SUCCESS
+
+        with patch.object(Scheduler, "advance", cancel_on_dispatch):
+            task = asyncio.create_task(self.record(config(), execute=execute))
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(entries, [])
+        self.assertEqual(self.interrupted_attempts(), [("demo", "skipped", "none")])
+
+    async def test_cancel_concurrent_probes_finalizes_each_once(self):
+        settings = self.remote(
+            targets=[{"id": "site", "host": "1.1.1.1", "families": [4]}],
+            probes=[{"id": "demo"}, {"id": "tcp", "targets": ["site"]}],
+        )
+        started = asyncio.Event()
+        entries, closed = [], []
+
+        async def execute(work, result):
+            entries.append(work.id)
+            if len(entries) == 2:
+                started.set()
+            result.stage = Stage.CONNECTED
+            result.retry = True
+            try:
+                await asyncio.Event().wait()
+            finally:
+                closed.append(work.id)
+
+        async def sleep(ms):
+            await asyncio.Event().wait()
+
+        task = asyncio.create_task(
+            run_recording(
+                self.directory,
+                settings,
+                clock=self.clock.read,
+                sleep_ms=sleep,
+                execute=execute,
+            )
+        )
+        await asyncio.wait_for(started.wait(), 3)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(entries, [1, 2])
+        self.assertCountEqual(closed, entries)
+        self.assertCountEqual(
+            self.interrupted_attempts(),
+            [("demo", "cancelled", "connected"), ("tcp", "cancelled", "connected")],
+        )
+
+    async def test_cancel_while_retry_waits_keeps_failure(self):
+        settings = self.remote(
+            targets=[{"id": "site", "host": "1.1.1.1", "families": [4]}]
+        )
+        waiting = asyncio.Event()
+        entries = []
+
+        async def execute(work, result):
+            entries.append(work.attempt)
+            result.outcome = Outcome.REFUSAL
+            result.retry = True
+
+        async def sleep(ms):
+            waiting.set()
+            await asyncio.Event().wait()
+
+        task = asyncio.create_task(
+            run_recording(
+                self.directory,
+                settings,
+                clock=self.clock.read,
+                sleep_ms=sleep,
+                execute=execute,
+            )
+        )
+        await asyncio.wait_for(waiting.wait(), 3)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(entries, [1])
+        self.assertEqual(self.interrupted_attempts(), [("tcp", "refusal", "none")])
+
     async def test_cancellation_reaps_probe_and_flushes_partial_attempt(self):
         started = asyncio.Event()
         closed = asyncio.Event()
@@ -393,15 +546,59 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await task
         self.assertTrue(closed.is_set())
-        with sqlite3.connect(self.directory / "recordings.sqlite3") as db:
+        self.assertEqual(
+            self.interrupted_attempts(), [("demo", "cancelled", "connected")]
+        )
+        with closing(sqlite3.connect(self.directory / "recordings.sqlite3")) as db:
             self.assertEqual(
-                db.execute("SELECT outcome,last_stage FROM attempts").fetchall(),
-                [("cancelled", "connected")],
+                db.execute(
+                    "SELECT metric_id, value FROM metric_values ORDER BY position"
+                ).fetchall(),
+                [("demo.connect", 5), ("demo.total", None)],
             )
-            self.assertEqual(
-                db.execute("SELECT status FROM sessions").fetchone(), ("interrupted",)
-            )
-        db.close()
+
+    async def test_writer_failure_during_timeout_cleanup_reaps_probe(self):
+        cleaning = threading.Event()
+        closed = []
+        settings = self.remote(
+            targets=[{"id": "site", "host": "1.1.1.1", "families": [4]}],
+            probes=[
+                {"id": "demo"},
+                {"id": "tcp", "targets": ["site"], "timeout_ms": 100},
+            ],
+        )
+
+        def capture_writer(*args, **kwargs):
+            nonlocal writer
+            writer = RecordingWriter(*args, **kwargs, batch_size=1)
+            return writer
+
+        def fail(store, batch):
+            if not cleaning.wait(3):
+                raise TimeoutError("Probe never entered cleanup")
+            raise sqlite3.OperationalError("disk full")
+
+        async def execute(work, result):
+            if work.operation.probe_id == "demo":
+                result.outcome = Outcome.SUCCESS
+                return
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await writer.wait_failed()
+                closed.append(work.id)
+
+        writer = None
+        with (
+            patch("comon.recording.RecordingWriter", side_effect=capture_writer),
+            patch.object(RecordingStore, "save_batch", fail),
+            self.assertRaisesRegex(sqlite3.OperationalError, "disk full"),
+        ):
+            await asyncio.wait_for(self.record(settings, execute=execute), 5)
+        self.assertEqual(closed, [2])
+        self.assertEqual(writer.stats.failed, 1)
+        self.assertEqual(self.interrupted_attempts(), [])
 
     async def test_writer_failure_wakes_long_wait(self):
         with (
@@ -897,8 +1094,6 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report.stats.events, 1)
 
     async def test_real_queue_overflow_is_counted_once_and_does_not_retry(self):
-        import threading
-
         release = threading.Event()
         save = RecordingStore.save_batch
 

@@ -201,6 +201,7 @@ class WriterTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(task, 3)
         with self.assertRaises(RuntimeError):
             writer.submit(self.sample)
+        self.assertFalse(writer._thread.is_alive())
 
         def check_cancelled_session():
             # Opening the store would recover unfinished sessions before inspection.
@@ -245,6 +246,12 @@ class WriterTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.check_saved, [self.sample])
 
     async def test_cancel_during_shutdown_waits_for_final_commit(self) -> None:
+        await self.check_cancel_during_shutdown(1)
+
+    async def test_repeated_cancel_during_shutdown_still_joins_writer(self) -> None:
+        await self.check_cancel_during_shutdown(2)
+
+    async def check_cancel_during_shutdown(self, cancellations: int) -> None:
         started = threading.Event()
         release = threading.Event()
         save = RecordingStore.save_batch
@@ -264,7 +271,9 @@ class WriterTests(unittest.IsolatedAsyncioTestCase):
             task = asyncio.create_task(record())
             try:
                 await wait_for_event(started)
-                task.cancel()
+                for _ in range(cancellations):
+                    task.cancel()
+                    await asyncio.sleep(0)
                 await asyncio.sleep(0)
                 finished_early = task.done()
             finally:
@@ -272,7 +281,13 @@ class WriterTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await task
         self.assertFalse(finished_early)
+        self.assertFalse(writer._thread.is_alive())
         self.assertEqual(writer.stats.committed, 1)
+        # Inspect the final status before any recovery on reopen.
+        with closing(sqlite3.connect(self.directory / "recordings.sqlite3")) as db:
+            self.assertEqual(
+                db.execute("SELECT status FROM sessions").fetchall(), [("interrupted",)]
+            )
         self.addCleanup(self.check_saved, [self.sample])
 
     async def test_database_lock_reports_unsaved_batch(self) -> None:
