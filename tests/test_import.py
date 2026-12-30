@@ -72,6 +72,73 @@ class ImportTests(unittest.TestCase):
         for file in self.bundle.iterdir():
             self.assertEqual(file.read_bytes(), (copy / file.name).read_bytes())
 
+    def test_legacy_execution_metadata_is_unknown(self):
+        import_session(self.bundle, self.out)
+        for directory in (self.source, self.out):
+            with open_store(directory) as store:
+                self.assertIsNone(store.execution_metadata(self.key))
+
+    def test_reject_invalid_execution_metadata(self):
+        name = "events.jsonl"
+        event = json.loads((self.bundle / name).read_bytes())
+        event["kind"] = "execution_metadata"
+        valid = {"schema_version": "1.0", "control_targets": ["site"]}
+        invalid = [
+            {},
+            {"schema_version": "1.0"},
+            {**valid, "schema_version": "2.0"},
+            {**valid, "host": "a.example.com"},
+            *[
+                {**valid, "control_targets": value}
+                for value in (
+                    "site",
+                    None,
+                    [True],
+                    ["site", "site"],
+                    ["a.example.com"],
+                    ["a" * 64],
+                    [f"t{i}" for i in range(9)],
+                )
+            ],
+        ]
+        for index, details in enumerate([*invalid, valid]):
+            with self.subTest(details=details):
+                event["details"] = details
+                raw = json.dumps(event).encode() + b"\n"
+                if details == valid:
+                    raw += json.dumps({**event, "event_id": 8}).encode() + b"\n"
+                self.rewrite(name, raw)
+                destination = self.root / f"invalid-{index}"
+                with self.assertRaises(ValueError):
+                    import_session(self.bundle, destination)
+                self.assertFalse(destination.exists())
+
+    def test_unsupported_platform_rejected_before_staging(self) -> None:
+        with (
+            patch("comon.storage.export.sys", SimpleNamespace(platform="darwin")),
+            patch(
+                "comon.storage.importer.TemporaryDirectory", wraps=TemporaryDirectory
+            ) as staging,
+            self.assertRaisesRegex(NotImplementedError, "Linux or Windows"),
+        ):
+            import_session(self.bundle, self.out)
+        staging.assert_not_called()
+        self.assertEqual(set(self.root.iterdir()), {self.source, self.bundle})
+
+    def test_destination_created_during_import_is_untouched(self) -> None:
+        def compete(line):
+            if not self.out.exists():
+                self.out.mkdir()
+            return decode_observation(line)
+
+        with (
+            patch("comon.storage.importer.decode_observation", side_effect=compete),
+            self.assertRaises(FileExistsError),
+        ):
+            import_session(self.bundle, self.out)
+        self.assertEqual(list(self.out.iterdir()), [])
+        self.assertEqual(set(self.root.iterdir()), {self.source, self.bundle, self.out})
+
     def test_existing_destination(self):
         with self.assertRaises(FileExistsError):
             import_session(self.bundle, self.source)
@@ -149,6 +216,44 @@ class ImportTests(unittest.TestCase):
         ]:
             self.rewrite(name, json.dumps({**event, **changes}).encode() + b"\n")
             self.reject()
+
+    def test_rehashed_invalid_suppression_links_are_not_published(self):
+        name = "events.jsonl"
+        event = json.loads((self.bundle / name).read_bytes())
+        event["kind"] = "suppression"
+        details = {
+            "reason": "rate_limit",
+            "probe_id": "demo",
+            "target_id": "fixture",
+            "family": 6,
+            "scheduled_ms": 0,
+            "count": 1,
+            "sequence": None,
+            "retry_of_sequence": 1,
+        }
+        for index, changes in enumerate(
+            [
+                {"retry_of_sequence": 2},  # Gap below the cutoff.
+                {"retry_of_sequence": 99},
+                {"retry_of_sequence": True},
+                {"retry_of_sequence": 2**63},
+                {"sequence": 1, "retry_of_sequence": None},
+                {"sequence": 3},
+                {"probe_id": "tcp"},
+                {"target_id": "other"},
+                {"family": 4},
+                {"count": 0},
+                {"count": True},
+            ]
+        ):
+            with self.subTest(changes=changes):
+                event["details"] = {**details, **changes}
+                self.rewrite(name, json.dumps(event).encode() + b"\n")
+                destination = self.root / f"invalid-{index}"
+                with self.assertRaises(ValueError):
+                    import_session(self.bundle, destination)
+                self.assertFalse(destination.exists())
+        self.assertEqual(set(self.root.iterdir()), {self.source, self.bundle})
 
     def test_missing_extra_and_linked_files(self):
         extra = self.bundle / "recordings.sqlite3"

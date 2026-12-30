@@ -1,6 +1,7 @@
 """Offline preflight estimates for recording and exporting on local volumes."""
 
 import shutil
+import stat
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -50,6 +51,7 @@ _EVENT_ALLOWANCE = 512
 _DB_EVENT = 256
 _LOG_FIXED = 64 * 1024
 _MANIFEST = 64 * 1024
+_EXECUTION_EVENT = 1024  # One envelope and up to eight 63-character IDs.
 _WAL_BASE = 4 * _MIB + 32 * 1024
 _WAL_WINDOW_S = 60
 _WAL_PER_WRITE = 64 * 1024
@@ -60,6 +62,7 @@ class Estimate:
     traffic_bytes: int
     daily_traffic_bytes: int
     observation_records: int
+    event_records: int
     payload_bytes: int
     index_bytes: int
     database_bytes: int
@@ -107,10 +110,11 @@ def _estimate(plan: MeasurementPlan, duration: int, *, conservative: bool) -> Es
             * attempts
             * _TRAFFIC[op.probe_id]
         )
+        # A suppressed prerequisite writes an event even without an observation.
+        writes += min(starts, count_starts(_WAL_WINDOW_S, op.interval_s)) * attempts
         if op.requested:
             rows += count
             metrics += count * len(op.retain)
-            writes += min(starts, count_starts(_WAL_WINDOW_S, op.interval_s)) * attempts
 
     def allowance(size: int) -> int:
         return (3 * size + 1) // 2 if conservative else size
@@ -120,6 +124,7 @@ def _estimate(plan: MeasurementPlan, duration: int, *, conservative: bool) -> Es
     database = allowance(_DB_FIXED + payload + indexes + events * _DB_EVENT)
     export = allowance(
         _MANIFEST
+        + _EXECUTION_EVENT
         + rows * _JSON_ROW
         + metrics * _JSON_METRIC
         + events * _EVENT_ALLOWANCE
@@ -129,6 +134,7 @@ def _estimate(plan: MeasurementPlan, duration: int, *, conservative: bool) -> Es
         traffic_bytes=traffic,
         daily_traffic_bytes=daily,
         observation_records=rows,
+        event_records=events + 1,
         payload_bytes=payload,
         index_bytes=indexes,
         database_bytes=database,
@@ -153,7 +159,7 @@ def estimate_resources(
             reasons.append("recording_limit")
         if estimate.export_bytes > MAX_EXPORT_BYTES:
             reasons.append("export_size")
-        if estimate.observation_records > MAX_RECORDS:
+        if max(estimate.observation_records, estimate.event_records) > MAX_RECORDS:
             reasons.append("export_records")
         required = estimate.peak_bytes
         if export_disk is not None:
@@ -186,17 +192,26 @@ def estimate_resources(
     return ResourcePreview(plan, scheduled, high, reasons, suggestion)
 
 
+def measure_recording_disks(
+    directory: Path, export_directory: Path | None
+) -> tuple[DiskSpace, DiskSpace | None]:
+    """Measure each volume once, returning a second reading only for a separate disk."""
+    disk = DiskSpace.measure(directory)
+    if export_directory is None:
+        return disk, None
+    info = export_directory.stat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError("Expected an existing export directory")
+    if info.st_dev == directory.stat().st_dev:
+        return disk, None
+    return disk, DiskSpace.measure(export_directory)
+
+
 def preview_recording(
     config: RecordingConfig, directory: Path, *, export_directory: Path | None = None
 ) -> dict[str, object]:
     """Measure existing directories outside the event loop and return a JSON preview."""
-    disk = DiskSpace.measure(directory)
-    other = None
-    if (
-        export_directory is not None
-        and export_directory.stat().st_dev != directory.stat().st_dev
-    ):
-        other = DiskSpace.measure(export_directory)
+    disk, other = measure_recording_disks(directory, export_directory)
     result = estimate_resources(config, disk, export_disk=other)
     return {
         **result.plan.preview(),
@@ -225,6 +240,7 @@ def preview_recording(
             "database_event_bytes_per_attempt": _DB_EVENT,
             "event_bytes_per_attempt": _EVENT_ALLOWANCE,
             "manifest_bytes": _MANIFEST,
+            "execution_event_bytes": _EXECUTION_EVENT,
             "export_headroom_bytes": EXPORT_CHUNK_BYTES,
             "log_bytes": _LOG_FIXED,
             "wal_base_bytes": _WAL_BASE,

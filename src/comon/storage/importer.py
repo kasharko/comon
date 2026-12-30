@@ -17,6 +17,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 
 from .._json import unique_object
+from ..configuration import ExecutionMetadata
 from ..interchange import (
     MAX_RECORD_BYTES,
     _check_version,
@@ -26,7 +27,7 @@ from ..interchange import (
 from ..observations import SessionMetadata
 from . import RecordingStore
 from ._database import check_space, connection
-from .export import EXCLUSIONS, MAX_EXPORT_BYTES, MAX_RECORDS, _publish
+from .export import EXCLUSIONS, MAX_EXPORT_BYTES, MAX_RECORDS, _publisher
 
 _FILES = {"observations.jsonl", "events.jsonl"}
 _MAX_ID = 2**63 - 1
@@ -172,6 +173,7 @@ def _restore(
     if last != manifest.sequence_cutoff or units != manifest.units:
         raise ValueError("Incorrect sequence cutoff or units")
     last = 0
+    has_execution = False
     lines = _lines(source / "events.jsonl", manifest.files["events.jsonl"])
     for batch in batched(lines, 32):
         check_space(directory, len(batch) * MAX_RECORD_BYTES)
@@ -185,6 +187,15 @@ def _restore(
                 ):
                     raise ValueError("Inconsistent event session or ID")
                 last = event.event_id
+                if event.kind == "suppression":
+                    store._validate_suppression(
+                        manifest.session.session_id, event.details
+                    )
+                elif event.kind == "execution_metadata":
+                    if has_execution:
+                        raise ValueError("Duplicate execution metadata")
+                    ExecutionMetadata.model_validate(event.details)
+                    has_execution = True
                 db.execute(
                     "INSERT INTO events VALUES (?,?,?,?,?)",
                     (
@@ -215,6 +226,7 @@ def import_session(source: Path, destination: Path) -> UUID:
             raise ValueError("Recording paths must not traverse links")
     if destination.parent.samefile(source):
         raise ValueError("Choose a destination outside the export directory")
+    publish = _publisher()
     manifest = _manifest(source)
     check_space(destination.parent, sum(f.bytes for f in manifest.files.values()))
     with TemporaryDirectory(dir=destination.parent, prefix=".comon-import-") as name:
@@ -223,5 +235,5 @@ def import_session(source: Path, destination: Path) -> UUID:
             if not owner:
                 raise RuntimeError("Import database is busy")
             _restore(source, staged, db, manifest)
-        _publish(staged, destination)
+        publish(staged, destination)
     return manifest.session.session_id

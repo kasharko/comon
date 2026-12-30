@@ -5,7 +5,7 @@ import json
 import os
 import sqlite3
 import sys
-from collections.abc import Generator, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -133,34 +133,37 @@ def _export(db: sqlite3.Connection, source: Path, key: str, output: _Output) -> 
     output.write("manifest.json", iter([_json(manifest)]))
 
 
-def _publish(staged: Path, destination: Path) -> None:
-    # POSIX rename can silently replace an empty directory created by another
-    # process. Linux provides an atomic no-replace flag. Windows refuses by default.
-    if sys.platform == "linux":
-        import ctypes
+def _publish_linux(staged: Path, destination: Path) -> None:
+    import ctypes
 
-        rename = ctypes.CDLL(None, use_errno=True).renameat2
-        rename.argtypes = [
-            ctypes.c_int,
-            ctypes.c_char_p,
-            ctypes.c_int,
-            ctypes.c_char_p,
-            ctypes.c_uint,
-        ]
-        at_fdcwd, no_replace = -100, 1
-        if rename(
-            at_fdcwd,
-            os.fsencode(staged),
-            at_fdcwd,
-            os.fsencode(destination),
-            no_replace,
-        ):
-            code = ctypes.get_errno()
-            raise OSError(code, os.strerror(code), destination)
-    elif sys.platform == "win32":
-        staged.rename(destination)
-    else:
-        raise NotImplementedError("Safe export publication requires Linux or Windows")
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    rename.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    at_fdcwd, no_replace = -100, 1
+    if rename(
+        at_fdcwd,
+        os.fsencode(staged),
+        at_fdcwd,
+        os.fsencode(destination),
+        no_replace,
+    ):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), destination)
+
+
+def _publisher() -> Callable[[Path, Path], object]:
+    # POSIX rename can replace a directory created during staging. Windows
+    # rename refuses by default, and Linux provides an atomic no-replace flag.
+    if sys.platform == "linux":
+        return _publish_linux
+    if sys.platform == "win32":
+        return Path.rename
+    raise NotImplementedError("Safe recording transfers require Linux or Windows")
 
 
 def export_session(directory: Path, session_id: UUID, destination: Path) -> None:
@@ -169,9 +172,10 @@ def export_session(directory: Path, session_id: UUID, destination: Path) -> None
         raise FileExistsError(destination)
     if any(p.is_symlink() or p.is_junction() for p in destination.absolute().parents):
         raise ValueError("Export directory must not traverse links")
+    publish = _publisher()
     check_space(destination.parent)
     with TemporaryDirectory(dir=destination.parent, prefix=".comon-") as name:
         staged = Path(name)
         with _snapshot(directory) as db:
             _export(db, directory, str(session_id), _Output(staged))
-        _publish(staged, destination)
+        publish(staged, destination)

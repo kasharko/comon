@@ -23,6 +23,7 @@ class Dispatch:
     deadline_ms: int
     attempt: int
     address: str | None
+    anchor: Reading
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,7 @@ class Skipped:
     operation: PlannedOperation
     scheduled_ms: int
     reason: str
+    anchor: Reading
     count: int = 1
 
 
@@ -45,9 +47,11 @@ class Decision:
 class _Slot:
     op: PlannedOperation
     due: int
+    anchor: Reading
     last_id: int = 0
     starts: int = 0
     pending: int | None = None
+    queued_ms: int = 0
     attempt: int = 1
     blocked: str = "dependency"
     completed: int | None = None
@@ -56,7 +60,7 @@ class _Slot:
 
     def skip(self, reason: str) -> Skipped:
         assert self.pending is not None
-        result = Skipped(self.op, self.pending, reason)
+        result = Skipped(self.op, self.pending, reason, self.anchor)
         self.pending = None
         self.failure = reason
         return result
@@ -86,6 +90,18 @@ def _validated(answers: tuple[str, ...], family: int | None) -> tuple[str, ...]:
     return tuple(dict.fromkeys(result))
 
 
+def validate_control_targets(
+    config: RecordingConfig, control_targets: Collection[str]
+) -> frozenset[str]:
+    """Freeze the selection and require targets used by enabled probes."""
+    controls = frozenset(control_targets)
+    declared = {target.id for target in config.targets}
+    enabled = {key for probe in config.probes if probe.enabled for key in probe.targets}
+    if not controls.issubset(declared & enabled):
+        raise ValueError("Unknown control target")
+    return controls
+
+
 class Scheduler:
     """Call advance on wake or completion. Times are elapsed ms including sleep."""
 
@@ -103,9 +119,7 @@ class Scheduler:
         self._end = config.duration_s * 1000
         self._config = config
         self._disk = disk
-        self._controls = frozenset(control_targets)
-        if self._controls - {t.id for t in config.targets}:
-            raise ValueError("Unknown control target")
+        self._controls = validate_control_targets(config, control_targets)
         self._slots = []
         groups: dict[tuple[str, int | None], int] = {}
         preview = estimate_resources(config, disk)
@@ -130,7 +144,7 @@ class Scheduler:
                 phase = groups.setdefault(
                     (op.target_id, op.family), len(groups) * spacing
                 )
-            self._slots.append(_Slot(op, phase))
+            self._slots.append(_Slot(op, phase, self._origin))
         self._lookups = {
             (slot.op.target_id, slot.op.family): slot
             for slot in self._slots
@@ -149,6 +163,7 @@ class Scheduler:
         self.estimated_traffic_bytes = 0
         self.observed_traffic_bytes = 0
         self.reserved_database_bytes = INITIAL_DATABASE_BYTES
+        self._pending_disk_bytes = INITIAL_DATABASE_BYTES
 
     @property
     def in_flight(self) -> int:
@@ -177,8 +192,9 @@ class Scheduler:
         observed_bytes: int = 0,
         retry: bool = False,
         success: bool = True,
+        completed_at: Reading | None = None,
     ) -> bool:
-        """Acknowledge resource cleanup. Return whether a retry was queued."""
+        """Acknowledge cleanup. Only the attempt deadline uses executor completion."""
         if type(observed_bytes) is not int or observed_bytes < 0:
             raise ValueError("Invalid byte count")
         work, slot = self._active.pop(work_id)
@@ -190,7 +206,8 @@ class Scheduler:
             self._charges.append((now, 0, excess))
             self._excess += excess
         self.observed_traffic_bytes += observed_bytes
-        cancelled = work_id in self._cancelling or now >= work.deadline_ms
+        completed_ms = self.elapsed(completed_at) if completed_at is not None else now
+        cancelled = work_id in self._cancelling or completed_ms >= work.deadline_ms
         self._cancelling.discard(work_id)
         # Cleanup of an older attempt must not fail the next lookup.
         if slot.pending is not None and slot.pending > work.scheduled_ms:
@@ -206,6 +223,8 @@ class Scheduler:
         if retry and work.attempt < slot.op.attempts_per_start:
             slot.attempt += 1
             slot.pending = work.scheduled_ms
+            slot.queued_ms = now
+            slot.anchor = work.anchor
             return True
         if cancelled:
             slot.failure = "dependency_timeout"
@@ -235,17 +254,35 @@ class Scheduler:
             missed = (cutoff - slot.due) // interval + 1
             skips.append(
                 Skipped(
-                    slot.op, slot.due, "suspend" if slept else "missed_deadline", missed
+                    slot.op,
+                    slot.due,
+                    "suspend" if slept else "missed_deadline",
+                    self._previous,
+                    missed,
                 )
             )
             slot.due += interval * missed
         if slot.due <= now and slot.due < self._end:
             slot.pending = slot.due
+            slot.queued_ms = now
+            slot.anchor = self._previous
             slot.due += interval
             slot.attempt = 1
             slot.failure = None
             slot.addresses = ()
             slot.blocked = "dependency"
+
+    def _pending_suppression(self, slot: _Slot, now: int) -> str | None:
+        # A retry keeps its original schedule but only starts waiting at cleanup
+        # acknowledgement. Its consumer must wait for the same lookup occurrence.
+        wake = max(self._next_wake, slot.queued_ms)
+        if "resolve" in slot.op.dependencies:
+            lookup = self._lookups[slot.op.target_id, slot.op.family]
+            if lookup.failure:
+                return lookup.failure
+            if lookup.pending == slot.pending:
+                wake = max(wake, lookup.queued_ms)
+        return "missed_deadline" if now > wake + _LATE_MS else None
 
     def _reserve(self, op: PlannedOperation, now: int) -> str | None:
         traffic, storage = attempt_cost(op)
@@ -258,9 +295,11 @@ class Scheduler:
         total = self.reserved_database_bytes + storage
         if total > self._config.recording_limit_bytes:
             return "recording_limit"
-        if self._disk.free - total - self._workspace <= self._disk.reserve:
+        pending = self._pending_disk_bytes + storage
+        if self._disk.free - pending - self._workspace <= self._disk.reserve:
             return "disk"
         self.reserved_database_bytes = total
+        self._pending_disk_bytes = pending
         if traffic:
             self._charges.append((now, traffic, 0))
             self.estimated_traffic_bytes += traffic
@@ -293,6 +332,7 @@ class Scheduler:
         )
 
     def advance(self, *, disk: DiskSpace | None = None) -> Decision:
+        """A fresh disk reading accounts for setup and completed writes."""
         if self._stopped:
             return Decision((), (), (), None)
         reading = self._clock()
@@ -303,11 +343,15 @@ class Scheduler:
             raise ValueError("Clock counters cannot go backwards")
         now = self.elapsed(reading)
         slept = reading.suspended_ms > self._previous.suspended_ms
-        self._previous = reading
         if slept:
             self._resume_ms = now
         if disk is not None:
             self._disk = disk
+            # Keep in-flight reservations, including work awaiting cancellation
+            # cleanup. The lifetime recording limit remains cumulative.
+            self._pending_disk_bytes = sum(
+                attempt_cost(work.operation)[1] for work, _ in self._active.values()
+            )
         self._tokens = min(
             1000 if slept else 2000, self._tokens + now - self._last_refill
         )
@@ -320,14 +364,19 @@ class Scheduler:
 
         starts = []
         skips: list[Skipped] = []
+        # Consume failures while the lookup and consumer still share a release.
+        # Rolling the lookup forward clears its failure for the next occurrence.
+        if not slept:
+            for slot in self._slots:
+                if slot.pending is not None:
+                    reason = self._pending_suppression(slot, now)
+                    if reason:
+                        skips.append(slot.skip(reason))
+        # Project newly due times from the last reading before this wake.
+        # A jump during the wait must not rewrite the scheduled UTC.
         for slot in self._slots:
-            if (
-                not slept
-                and now > self._next_wake + _LATE_MS
-                and slot.pending is not None
-            ):
-                skips.append(slot.skip("missed_deadline"))
             self._release(slot, now, slept, skips)
+        self._previous = reading
         if now >= self._end:
             return Decision((), self.cancel(), tuple(skips), None)
         wake = min([self._end] + [s.due for s in self._slots])
@@ -355,6 +404,10 @@ class Scheduler:
             # Earlier releases can wait in their single slot until cleanup finishes.
             if any(w.operation == op and pending >= w.deadline_ms for w in active):
                 skips.append(slot.skip("overlap"))
+                continue
+            # Cleanup may outlast a pending release. Recheck time and capacity
+            # after acknowledgement before reserving any new starts.
+            if cancel:
                 continue
             if any(
                 w.operation.probe_id == op.probe_id
@@ -399,11 +452,18 @@ class Scheduler:
             slot.starts += 1
             deadline = min(now + op.timeout_ms, self._end)
             work = Dispatch(
-                self._serial, op, pending, now, deadline, slot.attempt, address
+                self._serial,
+                op,
+                pending,
+                now,
+                deadline,
+                slot.attempt,
+                address,
+                slot.anchor,
             )
             self._active[work.id] = (work, slot)
             starts.append(work)
             slot.pending = None
             wake = min(wake, deadline)
-        self._next_wake = wake
+        self._next_wake = now if cancel else wake
         return Decision(tuple(starts), tuple(cancel), tuple(skips), wake - now)

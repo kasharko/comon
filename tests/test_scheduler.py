@@ -2,7 +2,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from comon.budgets import DiskSpace, estimate_resources
+from comon.budgets import DiskSpace, attempt_cost, estimate_resources
 from comon.configuration import parse_configuration
 from comon.scheduler import Scheduler
 from comon.timing import FakeClock
@@ -54,6 +54,19 @@ class SchedulerTests(unittest.TestCase):
 
     def make(self, config, **kwargs):
         return Scheduler(config, self.clock.read, disk=DISK, **kwargs)
+
+    def test_controls_require_an_enabled_target(self):
+        config = settings()
+        with self.assertRaisesRegex(ValueError, "Unknown control target"):
+            self.make(config, control_targets=["t0", "typo"])
+        with self.assertRaisesRegex(ValueError, "Unknown control target"):
+            self.make(config.model_copy(update={"targets": ()}), control_targets=["t0"])
+        disabled = config.probes[0].model_copy(update={"enabled": False})
+        with self.assertRaisesRegex(ValueError, "Unknown control target"):
+            self.make(
+                config.model_copy(update={"probes": (disabled,)}),
+                control_targets=["t0"],
+            )
 
     def test_stagger_token_bucket_and_global_concurrency(self):
         scheduler = self.make(settings(5))
@@ -148,6 +161,32 @@ class SchedulerTests(unittest.TestCase):
         scheduler.finish(work.id)
         self.assertEqual(scheduler.in_flight, 0)
 
+    def test_cleanup_defers_reservations_until_next_decision(self):
+        config = settings(local=True, duration=6)
+        probes = tuple(
+            p.model_copy(update={"interval_s": 4}) if p.id == "demo" else p
+            for p in config.probes
+        )
+        scheduler = self.make(config.model_copy(update={"probes": probes}))
+        for work in scheduler.advance().starts:
+            scheduler.finish(work.id)
+        self.clock.advance(4000)
+        (demo,) = scheduler.advance().starts
+        reserved = scheduler.reserved_database_bytes
+        self.clock.advance(1000)
+        step = scheduler.advance()
+        self.assertEqual(step.cancel, (demo.id,))
+        self.assertFalse(step.starts)
+        self.assertEqual(scheduler.in_flight, 1)
+        self.assertEqual(scheduler.reserved_database_bytes, reserved)
+        self.assertEqual(scheduler.estimated_traffic_bytes, 1024)
+        self.clock.advance(1200)
+        scheduler.finish(demo.id, success=False)
+        (skip,) = scheduler.advance().skipped
+        self.assertEqual(skip.reason, "missed_deadline")
+        self.assertEqual(scheduler.in_flight, 0)
+        self.assertEqual(scheduler.estimated_traffic_bytes, 1024)
+
     def test_stop_and_duration_bound(self):
         scheduler = self.make(settings(duration=1))
         work = scheduler.advance().starts[0]
@@ -178,6 +217,156 @@ class SchedulerTests(unittest.TestCase):
         step = scheduler.advance(disk=DiskSpace(10**10, 1))
         self.assertEqual(step.skipped[0].reason, "disk")
         self.assertEqual(scheduler.estimated_traffic_bytes, 0)
+
+    def test_disk_refresh_does_not_charge_recorded_growth_twice(self):
+        config = settings(0, local=True, duration=10000)
+        estimate = estimate_resources(config, DISK).conservative
+        free = DISK.reserve + estimate.wal_bytes + estimate.log_bytes
+        disk = DiskSpace(DISK.total, free + estimate.database_bytes + 1)
+        for period in (None, 1, 137):
+            with self.subTest(refresh_period=period):
+                clock = FakeClock()
+                scheduler = Scheduler(config, clock.read, disk=disk)
+                for index in range(config.duration_s):
+                    reading = None
+                    if period and index % period == 0:
+                        # Model all previous reservations as physically allocated.
+                        reading = DiskSpace(
+                            disk.total, disk.free - scheduler.reserved_database_bytes
+                        )
+                    step = scheduler.advance(disk=reading)
+                    self.assertFalse(step.skipped, f"Unexpected skip at {index}")
+                    (work,) = step.starts
+                    scheduler.finish(work.id)
+                    clock.advance(1000)
+                self.assertEqual(
+                    scheduler.reserved_database_bytes, estimate.database_bytes
+                )
+
+    def test_disk_refresh_keeps_active_reservations_under_external_pressure(self):
+        config = settings(2)
+        estimate = estimate_resources(config, DISK).conservative
+        scheduler = self.make(config)
+        (first,) = scheduler.advance().starts
+        _, cost = attempt_cost(first.operation)
+        reserved = scheduler.reserved_database_bytes
+        self.clock.advance(100)
+        # Two attempts would leave exactly the protected reserve.
+        free = DISK.reserve + estimate.wal_bytes + estimate.log_bytes + 2 * cost
+        step = scheduler.advance(disk=DiskSpace(DISK.total, free))
+        self.assertFalse(step.starts)
+        self.assertEqual([skip.reason for skip in step.skipped], ["disk"])
+        self.assertEqual(scheduler.reserved_database_bytes, reserved)
+        self.assertEqual(scheduler.in_flight, 1)
+        self.assertEqual(scheduler.estimated_traffic_bytes, 1024)
+
+    def test_disk_refresh_reserves_new_growth_until_next_reading(self):
+        config = settings(0, local=True)
+        preview = estimate_resources(config, DISK)
+        estimate = preview.conservative
+        _, cost = attempt_cost(preview.plan.operations[0])
+        scheduler = self.make(config)
+        (first,) = scheduler.advance().starts
+        scheduler.finish(first.id)
+        self.clock.advance(1000)
+        # A fresh reading leaves room for just one further attempt.
+        free = DISK.reserve + estimate.wal_bytes + estimate.log_bytes + cost + 1
+        step = scheduler.advance(disk=DiskSpace(DISK.total, free))
+        self.assertFalse(step.skipped)
+        (second,) = step.starts
+        scheduler.finish(second.id)
+        self.clock.advance(1000)
+        self.assertEqual([s.reason for s in scheduler.advance().skipped], ["disk"])
+
+    def test_disk_refresh_keeps_lifetime_recording_limit(self):
+        limit = estimate_resources(
+            settings(duration=5), DISK
+        ).conservative.database_bytes
+        scheduler = self.make(settings(recording_limit_bytes=limit))
+        (first,) = scheduler.advance().starts
+        scheduler.finish(first.id)
+        self.clock.advance(5000)
+        step = scheduler.advance(disk=DISK)
+        self.assertEqual([skip.reason for skip in step.skipped], ["recording_limit"])
+        self.assertEqual(scheduler.reserved_database_bytes, limit)
+
+    def test_disk_reservation_survives_cleanup_until_commit_and_refresh(self):
+        config = settings(interval=10, attempts=2, duration=10)
+        preview = estimate_resources(config, DISK)
+        high = preview.conservative
+        traffic, cost = attempt_cost(preview.plan.operations[0])
+        floor = DISK.reserve + high.wal_bytes + high.log_bytes
+        for spare, committed in ((0, False), (1, False), (0, True)):
+            with self.subTest(spare=spare, committed=committed):
+                scheduler = self.make(config)
+                (first,) = scheduler.advance().starts
+                before_retry = scheduler.reserved_database_bytes
+                self.clock.advance(5000)
+                # Setup is on disk. The active attempt still needs its space.
+                pressure = DiskSpace(DISK.total, floor + 2 * cost + spare)
+                self.assertEqual(scheduler.advance(disk=pressure).cancel, (first.id,))
+                self.clock.advance(251)
+                self.assertTrue(scheduler.finish(first.id, success=False, retry=True))
+                # While the failed sample is queued the old reservation must stand.
+                # After commit, model actual growth one byte below the estimate.
+                fresh = (
+                    DiskSpace(DISK.total, pressure.free - cost + 1)
+                    if committed
+                    else None
+                )
+                step = scheduler.advance(disk=fresh)
+                if committed or spare:
+                    (retry,) = step.starts
+                    self.assertEqual(retry.attempt, 2)
+                    self.assertEqual(
+                        scheduler.reserved_database_bytes, high.database_bytes
+                    )
+                    self.assertEqual(scheduler.estimated_traffic_bytes, 2 * traffic)
+                    scheduler.finish(retry.id)
+                else:
+                    self.assertFalse(step.starts)
+                    self.assertEqual([s.reason for s in step.skipped], ["disk"])
+                    self.assertEqual(scheduler.reserved_database_bytes, before_retry)
+                    self.assertEqual(scheduler.estimated_traffic_bytes, traffic)
+
+    def test_lookup_and_tcp_retries_charge_observed_excess_once(self):
+        for excess, headroom in ((0, 0), (1, 0), (1, 1)):
+            with self.subTest(excess=excess, headroom=headroom):
+                config = settings(
+                    names=True,
+                    interval=20,
+                    duration=10,
+                    attempts=2,
+                    daily_traffic_bytes=3072 + headroom,
+                )
+                scheduler = self.make(config)
+                (lookup,) = scheduler.advance().starts
+                scheduler.finish(lookup.id, retry=True, observed_bytes=512 + excess)
+                self.clock.advance(2000)
+                (retry,) = scheduler.advance().starts
+                self.assertEqual(
+                    (retry.operation.probe_id, retry.attempt), ("resolve", 2)
+                )
+                scheduler.finish(retry.id, addresses=("1.1.1.1",), observed_bytes=512)
+                self.clock.advance(2000)
+                (tcp,) = scheduler.advance().starts
+                scheduler.finish(tcp.id, retry=True, observed_bytes=100)
+                self.clock.advance(2000)
+                step = scheduler.advance()
+                self.assertEqual(scheduler.observed_traffic_bytes, 1124 + excess)
+                if excess > headroom:
+                    self.assertFalse(step.starts)
+                    self.assertEqual(
+                        [s.reason for s in step.skipped], ["daily_traffic"]
+                    )
+                    self.assertEqual(scheduler.estimated_traffic_bytes, 2048)
+                else:
+                    (last,) = step.starts
+                    self.assertEqual(
+                        (last.operation.probe_id, last.attempt), ("tcp", 2)
+                    )
+                    self.assertEqual(scheduler.estimated_traffic_bytes, 3072)
+                    scheduler.finish(last.id)
 
     def test_retry_uses_both_limiters_and_budget(self):
         scheduler = self.make(settings(attempts=2))
@@ -225,6 +414,85 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(scheduler.advance().cancel, (first.id,))
         scheduler.finish(first.id, retry=True)
         self.assertEqual(scheduler.advance().starts[0].attempt, 2)
+
+    def test_slow_cleanup_preserves_retry_but_drops_stale_release(self):
+        scheduler = self.make(settings(interval=10, attempts=2, local=True))
+        demo, tcp = scheduler.advance().starts
+        scheduler.finish(demo.id)
+        for _ in range(4):
+            self.clock.advance(1000)
+            (demo,) = scheduler.advance().starts
+            scheduler.finish(demo.id)
+        self.clock.advance(1000)
+        self.assertEqual(scheduler.advance().cancel, (tcp.id,))
+        self.clock.advance(251)
+        self.assertTrue(scheduler.finish(tcp.id, retry=True))
+        step = scheduler.advance()
+        (skip,) = step.skipped
+        self.assertEqual(skip.operation.probe_id, "demo")
+        self.assertEqual((skip.scheduled_ms, skip.reason), (5000, "missed_deadline"))
+        (retry,) = step.starts
+        self.assertEqual(retry.operation, tcp.operation)
+        self.assertEqual(
+            (retry.scheduled_ms, retry.start_ms, retry.attempt), (0, 5251, 2)
+        )
+        scheduler.finish(retry.id)
+        self.assertEqual(scheduler.advance().delay_ms, 749)
+
+    def test_lookup_retry_does_not_lose_its_waiting_consumer_during_cleanup(self):
+        scheduler = self.make(settings(names=True, interval=20, attempts=2))
+        (lookup,) = scheduler.advance().starts
+        self.clock.advance(5000)
+        self.assertEqual(scheduler.advance().cancel, (lookup.id,))
+        self.clock.advance(251)
+        self.assertTrue(scheduler.finish(lookup.id, retry=True))
+        step = scheduler.advance()
+        self.assertFalse(step.skipped)
+        (retry,) = step.starts
+        self.assertEqual((retry.operation, retry.attempt), (lookup.operation, 2))
+
+    def test_cleanup_cannot_retry_past_end_or_next_release(self):
+        for duration in (8, 20):
+            with self.subTest(duration=duration):
+                scheduler = self.make(
+                    settings(interval=10, attempts=2, duration=duration)
+                )
+                (first,) = scheduler.advance().starts
+                self.clock.advance(5000)
+                self.assertEqual(scheduler.advance().cancel, (first.id,))
+                self.clock.advance(5100)
+                self.assertFalse(scheduler.finish(first.id, retry=True))
+                step = scheduler.advance()
+                if duration == 8:
+                    self.assertFalse(step.starts)
+                    self.assertIsNone(step.delay_ms)
+                else:
+                    (following,) = step.starts
+                    self.assertEqual(
+                        (following.scheduled_ms, following.attempt), (10000, 1)
+                    )
+
+    def test_retry_after_cleanup_still_checks_limits_and_late_wakes(self):
+        one = estimate_resources(settings(duration=5), DISK).conservative
+        for reason, limits in (
+            ("daily_traffic", {"daily_traffic_bytes": one.traffic_bytes}),
+            ("recording_limit", {"recording_limit_bytes": one.database_bytes}),
+            ("missed_deadline", {}),
+        ):
+            with self.subTest(reason=reason):
+                scheduler = self.make(settings(interval=10, attempts=2, **limits))
+                (first,) = scheduler.advance().starts
+                self.clock.advance(5000)
+                self.assertEqual(scheduler.advance().cancel, (first.id,))
+                self.clock.advance(251)
+                self.assertTrue(scheduler.finish(first.id, retry=True))
+                if reason == "missed_deadline":
+                    self.clock.advance(251)
+                step = scheduler.advance()
+                self.assertFalse(step.starts)
+                self.assertEqual([skip.reason for skip in step.skipped], [reason])
+                self.assertEqual(scheduler.estimated_traffic_bytes, one.traffic_bytes)
+                self.assertEqual(scheduler.reserved_database_bytes, one.database_bytes)
 
     def test_refuse_excessive_rate_with_alternative(self):
         for config in [settings(6), settings(names=True, attempts=2)]:
@@ -303,6 +571,65 @@ class SchedulerTests(unittest.TestCase):
         scheduler = self.make(config.model_copy(update={"targets": targets}))
         self.clock.suspend(1000)
         self.assertEqual(sum(s.count for s in scheduler.advance().skipped), 32)
+
+    def test_stop_during_lookup_cleanup_rejects_answer_and_retry(self):
+        scheduler = self.make(settings(names=True, interval=20, attempts=2))
+        (lookup,) = scheduler.advance().starts
+        self.clock.advance(5000)
+        self.assertEqual(scheduler.advance().cancel, (lookup.id,))
+        self.clock.advance(251)
+        self.assertEqual(scheduler.cancel(), ())
+        self.assertFalse(
+            scheduler.finish(lookup.id, addresses=("1.1.1.1",), retry=True)
+        )
+        self.assertEqual(scheduler.in_flight, 0)
+        step = scheduler.advance()
+        self.assertFalse(step.starts)
+        self.assertIsNone(step.delay_ms)
+
+    def test_lookup_result_after_recording_end_cannot_release_tcp(self):
+        scheduler = self.make(settings(names=True, interval=20, duration=3))
+        (lookup,) = scheduler.advance().starts
+        self.clock.advance(3001)
+        scheduler.finish(lookup.id, addresses=("1.1.1.1",))
+        step = scheduler.advance()
+        self.assertFalse(step.starts)
+        self.assertIsNone(step.delay_ms)
+        (skip,) = step.skipped
+        self.assertEqual((skip.operation.probe_id, skip.scheduled_ms), ("tcp", 0))
+        self.assertEqual(skip.reason, "dependency_timeout")
+
+    def test_failed_lookup_reason_belongs_only_to_previous_release(self):
+        scheduler = self.make(settings(names=True))
+        (old,) = scheduler.advance().starts
+        self.clock.advance(4999)
+        scheduler.finish(old.id, success=False)
+        self.clock.advance(1)
+        step = scheduler.advance()
+        (skip,) = step.skipped
+        self.assertEqual((skip.scheduled_ms, skip.reason), (0, "dependency_failed"))
+        (current,) = step.starts
+        scheduler.finish(current.id, addresses=("1.1.1.1",))
+        self.clock.advance(2000)
+        (tcp,) = scheduler.advance().starts
+        self.assertEqual((tcp.scheduled_ms, tcp.address), (5000, "1.1.1.1"))
+
+    def test_previous_lookup_answer_cannot_authorize_new_release(self):
+        scheduler = self.make(settings(names=True))
+        self.clock.advance(200)
+        (old,) = scheduler.advance().starts
+        self.clock.advance(4800)
+        self.assertFalse(scheduler.advance().starts)
+        self.clock.advance(100)
+        scheduler.finish(old.id, addresses=("8.8.8.8",))
+        (current,) = scheduler.advance().starts
+        self.assertEqual(
+            (current.operation.probe_id, current.scheduled_ms), ("resolve", 5000)
+        )
+        scheduler.finish(current.id, addresses=("1.1.1.1",))
+        self.clock.advance(2000)
+        (tcp,) = scheduler.advance().starts
+        self.assertEqual((tcp.scheduled_ms, tcp.address), (5000, "1.1.1.1"))
 
     def test_expired_lookup_does_not_poison_next_waiting_occurrence(self):
         scheduler = self.make(settings(names=True))

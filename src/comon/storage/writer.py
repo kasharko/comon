@@ -4,6 +4,7 @@ import asyncio
 from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from datetime import datetime
 from math import ceil
 from pathlib import Path
 from threading import Condition, Event, Thread
@@ -11,6 +12,7 @@ from time import monotonic
 from types import TracebackType
 from typing import Self
 
+from ..configuration import ExecutionMetadata
 from ..observations import Observation, SessionMetadata
 from . import Suppression, open_store
 
@@ -37,6 +39,7 @@ class RecordingWriter:
         metadata: SessionMetadata,
         config: dict[str, object],
         *,
+        execution: tuple[datetime, ExecutionMetadata] | None = None,
         capacity: int = 256,
         batch_size: int = 32,
     ) -> None:
@@ -46,6 +49,7 @@ class RecordingWriter:
         self._directory = directory
         self._metadata = metadata
         self._config = deepcopy(config)
+        self._execution = execution
         self._capacity = capacity
         self._batch_size = min(batch_size, capacity)
         self._queue: deque[tuple[float, Observation | Suppression]] = deque()
@@ -80,15 +84,17 @@ class RecordingWriter:
 
     def suppress(self, event: Suppression) -> None:
         """Keep one summary per plan operation and reason under queue pressure."""
-        if not self._enqueue(event):
-            key = (event.reason, event.probe_id, event.target_id, event.family)
-            previous = self._overflow.get(key)
-            self._overflow[key] = replace(
-                previous or event,
-                skipped=None,
-                retry_of_sequence=None if previous else event.retry_of_sequence,
-                count=event.count + (previous.count if previous else 0),
-            )
+        self._enqueue(event)
+
+    def _summarize(self, event: Suppression) -> None:
+        key = (event.reason, event.probe_id, event.target_id, event.family)
+        previous = self._overflow.get(key)
+        self._overflow[key] = replace(
+            previous or event,
+            skipped=None,
+            retry_of_sequence=None if previous else event.retry_of_sequence,
+            count=event.count + (previous.count if previous else 0),
+        )
 
     async def wait_failed(self) -> None:
         await self._failure.wait()
@@ -104,6 +110,9 @@ class RecordingWriter:
             if self._pending >= self._capacity:
                 if isinstance(observation, Observation) or observation.skipped:
                     self._dropped += 1
+                if isinstance(observation, Suppression):
+                    # Register the summary before a concurrent failure counts it.
+                    self._summarize(observation)
                 return False
             self._queue.append((monotonic(), observation))
             self._pending += 1
@@ -116,6 +125,7 @@ class RecordingWriter:
         try:
             await asyncio.to_thread(self._ready.wait)
         except asyncio.CancelledError:
+            self._interrupted = True
             await self._stop()
             raise
         if self._error is not None:
@@ -140,11 +150,17 @@ class RecordingWriter:
             self._condition.notify()
         # Cancellation must not release the caller while SQLite is still closing.
         joined = asyncio.create_task(asyncio.to_thread(self._thread.join))
-        try:
-            await asyncio.shield(joined)
-        except asyncio.CancelledError:
-            await joined
-            raise
+        cancelled = None
+        while not joined.done():
+            try:
+                await asyncio.shield(joined)
+            except asyncio.CancelledError as exc:
+                # Keep the join shielded even if the caller cancels again.
+                self._interrupted = True
+                cancelled = exc
+        joined.result()
+        if cancelled is not None:
+            raise cancelled
 
     def _next_batch(self) -> list[tuple[float, Observation | Suppression]]:
         with self._condition:
@@ -164,7 +180,9 @@ class RecordingWriter:
                 limit = self._config.get("recording_limit_bytes")
                 if isinstance(limit, int):
                     store.limit_growth(limit)
-                store.create_session(self._metadata, self._config)
+                store.create_session(
+                    self._metadata, self._config, execution=self._execution
+                )
                 self._ready.set()
                 last_commit = 0.0
                 while queued := self._next_batch():
@@ -188,9 +206,10 @@ class RecordingWriter:
                             self._committed += 1
                         self._pending -= len(batch)
                 # Once stopping, the producer no longer mutates the summaries.
-                for event in self._overflow.values():
-                    store.save_batch([event])
+                for key in tuple(self._overflow):
+                    store.save_batch([self._overflow[key]])
                     with self._condition:
+                        del self._overflow[key]
                         self._events += 1
                 if self._interrupted:
                     store._finish("interrupted")
@@ -198,9 +217,10 @@ class RecordingWriter:
             with self._condition:
                 self._stopping = True
                 self._error = error
-                self._failed = self._pending
+                self._failed = self._pending + len(self._overflow)
                 self._pending = 0
                 self._queue.clear()
+                self._overflow.clear()
             self._loop.call_soon_threadsafe(self._failure.set)
         finally:
             self._ready.set()

@@ -8,8 +8,8 @@ from ipaddress import ip_address
 from pathlib import Path
 from time import monotonic_ns
 
-from .budgets import DiskSpace, estimate_resources
-from .configuration import RecordingConfig, parse_configuration
+from .budgets import DiskSpace, estimate_resources, measure_recording_disks
+from .configuration import ExecutionMetadata, RecordingConfig, parse_configuration
 from .observations import (
     Arm,
     Connection,
@@ -22,11 +22,11 @@ from .observations import (
 )
 from .planner import PlannedOperation
 from .probes import REGISTRY, ProbeResult, simulate_demo
-from .scheduler import Dispatch, Scheduler, Skipped
+from .scheduler import Dispatch, Scheduler, Skipped, validate_control_targets
 from .storage import Suppression
 from .storage._database import prepare_directory
 from .storage.writer import RecordingWriter, WriterStats
-from .timing import Quality, Reading, Timing
+from .timing import Reading, Timing
 
 type Execute = Callable[[Dispatch, ProbeResult], Coroutine[object, object, None]]
 type Sleep = Callable[[int], Coroutine[object, object, None]]
@@ -48,11 +48,17 @@ class RecordingReport:
 
 
 @dataclass
+class _Execution:
+    start: Reading
+    finish: Reading
+    result: ProbeResult
+
+
+@dataclass
 class _Attempt:
     work: Dispatch
-    start: Reading
-    result: ProbeResult
-    task: asyncio.Task[None]
+    parent: Observation | None
+    task: asyncio.Task[_Execution | Skipped]
 
 
 def _connection(op: PlannedOperation, address: str | None = None) -> Connection:
@@ -80,26 +86,28 @@ class _Recording:
         self.clock = clock
         self.execute = execute
         self.sleep_ms = sleep_ms
+        owner = asyncio.current_task()
+        assert owner is not None
+        self._owner = owner
+        self._initial_cancellations = owner.cancelling()
         self.active: dict[int, _Attempt] = {}
-        self.parents: dict[PlannedOperation, Observation] = {}
+        self.waiting_parents: dict[tuple[PlannedOperation, int], Observation] = {}
 
-    def suppress(self, skip: Skipped) -> None:
+    def suppress(self, skip: Skipped, parent: Observation | None = None) -> None:
         op = skip.operation
         now = self.clock()
         sample = None
-        parent = self.parents.pop(op, None)
+        if parent is None:
+            parent = self.waiting_parents.pop((op, skip.scheduled_ms), None)
         if op.requested and not parent and skip.reason != "writer_full":
-            lag = self.scheduler.elapsed(now) - skip.scheduled_ms
-            flags = {Quality.SUSPEND} if skip.reason == "suspend" else set()
-            if not now.sync_known:
-                flags.add(Quality.SYNC_UNKNOWN)
+            offset = skip.scheduled_ms - self.scheduler.elapsed(skip.anchor)
             timing = Timing(
-                now.utc - timedelta(milliseconds=lag),
+                skip.anchor.utc + timedelta(milliseconds=offset),
                 None,
                 None,
                 None,
                 None,
-                frozenset(flags),
+                Timing.capture(skip.anchor, now).flags,
             )
             sample = self.session.observe(
                 REGISTRY[op.probe_id],
@@ -124,27 +132,48 @@ class _Recording:
             )
         )
 
-    async def finish(self, key: int, forced: Outcome | None = None) -> None:
-        attempt = self.active[key]
-        work, result = attempt.work, attempt.result
-        op = work.operation
-        if forced:
-            attempt.task.cancel()
-            await asyncio.gather(attempt.task, return_exceptions=True)
+    async def _execute(self, work: Dispatch) -> _Execution | Skipped:
+        # A queued child can run before the owner processes its CancelledError.
+        if self._owner.cancelling() > self._initial_cancellations:
+            return Skipped(work.operation, work.scheduled_ms, "cancelled", work.anchor)
+        start = self.clock()
+        # The scheduler discards pending releases on suspend, so the anchor
+        # and dispatch share a suspend counter. Check it before the deadline.
+        if start.suspended_ms != work.anchor.suspended_ms:
+            return Skipped(work.operation, work.scheduled_ms, "suspend", work.anchor)
+        if self.scheduler.elapsed(start) >= work.deadline_ms:
+            return Skipped(
+                work.operation, work.scheduled_ms, "missed_deadline", work.anchor
+            )
+        result = ProbeResult()
         try:
-            attempt.task.result()
+            await self.execute(work, result)
         except asyncio.CancelledError:
-            forced = forced or Outcome.CANCELLED
+            result.outcome = Outcome.CANCELLED
         except TimeoutError:
             result.outcome = Outcome.TIMEOUT
         except Exception:  # noqa: BLE001 - retain partial progress on adapter failure
             result.outcome = Outcome.INTERNAL_ERROR
             result.retry = False
-        del self.active[key]
-        now = self.clock()
-        if now.suspended_ms != attempt.start.suspended_ms:
+        return _Execution(start, self.clock(), result)
+
+    def finish(self, key: int, forced: Outcome | None = None) -> None:
+        attempt = self.active.pop(key)
+        work = attempt.work
+        op = work.operation
+        execution = (
+            Skipped(op, work.scheduled_ms, "cancelled", work.anchor)
+            if attempt.task.cancelled()
+            else attempt.task.result()
+        )
+        if isinstance(execution, Skipped):
+            self.scheduler.finish(key, success=False)
+            self.suppress(execution, attempt.parent)
+            return
+        start, finish, result = execution.start, execution.finish, execution.result
+        if finish.suspended_ms != start.suspended_ms:
             forced = Outcome.CANCELLED
-        elif not forced and self.scheduler.elapsed(now) >= work.deadline_ms:
+        elif not forced and self.scheduler.elapsed(finish) >= work.deadline_ms:
             forced = Outcome.TIMEOUT
         outcome = forced or result.outcome
         retry = (
@@ -153,21 +182,19 @@ class _Recording:
             and outcome not in (Outcome.SUCCESS, Outcome.CANCELLED, Outcome.UNSUPPORTED)
         )
         if op.requested:
-            lag = self.scheduler.elapsed(attempt.start) - work.scheduled_ms
+            offset = work.scheduled_ms - self.scheduler.elapsed(work.anchor)
             scheduled = replace(
-                attempt.start,
-                utc=attempt.start.utc - timedelta(milliseconds=lag),
-                monotonic_ms=attempt.start.monotonic_ms - lag,
+                work.anchor,
+                utc=work.anchor.utc + timedelta(milliseconds=offset),
+                monotonic_ms=work.anchor.monotonic_ms + offset,
             )
-            parent = self.parents.pop(op) if work.attempt > 1 else None
-            if parent:
-                scheduled = replace(scheduled, utc=parent.timing.scheduled_utc)
+            parent = attempt.parent
             sample = self.session.observe(
                 REGISTRY[op.probe_id],
                 outcome,
                 result.stage,
                 result.values,
-                timing=Timing.capture(scheduled, attempt.start, now),
+                timing=Timing.capture(scheduled, start, finish),
                 connection=replace(
                     _connection(op, work.address),
                     interface=result.interface,
@@ -179,17 +206,20 @@ class _Recording:
             )
             if not self.writer.submit(sample):
                 retry = False
-                self.suppress(Skipped(op, work.scheduled_ms, "writer_full"))
+                self.suppress(
+                    Skipped(op, work.scheduled_ms, "writer_full", work.anchor)
+                )
         queued = self.scheduler.finish(
             key,
             addresses=result.addresses,
             observed_bytes=result.observed_bytes,
             retry=retry,
             success=outcome == Outcome.SUCCESS,
+            completed_at=finish,
         )
 
         if queued and op.requested:
-            self.parents[op] = sample
+            self.waiting_parents[op, work.scheduled_ms] = sample
 
     async def _wake(self, deadline: int) -> None:
         # A synchronous fixture may already have completed before this timer runs.
@@ -204,20 +234,27 @@ class _Recording:
             while not failure.done():
                 for key in list(self.active):
                     if self.active[key].task.done():
-                        await self.finish(key)
+                        self.finish(key)
                 decision = self.scheduler.advance()
                 now = self.scheduler.elapsed(self.clock())
-                for key in decision.cancel:
-                    await self.finish(key, Outcome.TIMEOUT)
+                if decision.cancel:
+                    tasks = [self.active[key].task for key in decision.cancel]
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    for key in decision.cancel:
+                        self.finish(key, Outcome.TIMEOUT)
                 for skip in decision.skipped:
                     self.suppress(skip)
                 for work in decision.starts:
-                    result = ProbeResult()
+                    # A later release can be skipped while this retry is active.
+                    parent = None
+                    if work.operation.requested and work.attempt > 1:
+                        parent = self.waiting_parents.pop(
+                            (work.operation, work.scheduled_ms)
+                        )
                     self.active[work.id] = _Attempt(
-                        work,
-                        self.clock(),
-                        result,
-                        asyncio.create_task(self.execute(work, result)),
+                        work, parent, asyncio.create_task(self._execute(work))
                     )
                 if decision.delay_ms is None:
                     break
@@ -237,14 +274,13 @@ class _Recording:
         finally:
             self.scheduler.cancel()
             failure.cancel()
-            for attempt in self.active.values():
-                attempt.task.cancel()
+            cancelled = {k for k, a in self.active.items() if a.task.cancel()}
             await asyncio.gather(
                 failure, *(a.task for a in self.active.values()), return_exceptions=True
             )
             if failure.cancelled():
                 for key in list(self.active):
-                    await self.finish(key, Outcome.CANCELLED)
+                    self.finish(key, Outcome.CANCELLED if key in cancelled else None)
 
 
 async def run_recording(
@@ -255,16 +291,22 @@ async def run_recording(
     clock: Callable[[], Reading] = _read,
     sleep_ms: Sleep = _sleep,
     control_targets: Collection[str] = (),
+    export_directory: Path | None = None,
 ) -> RecordingReport:
-    """Record offline. Only trusted, explicitly injected fixtures can simulate TCP."""
+    """Record offline. The optional export directory is used only for preflight.
+
+    Only trusted, explicitly injected fixtures can simulate TCP.
+    """
     config = parse_configuration(config.model_dump_json())
     if execute is None and any(p.id != "demo" for p in config.probes):
         raise ValueError("A synthetic executor is required for remote operations")
+    controls = validate_control_targets(config, control_targets)
+    execution = ExecutionMetadata(schema_version="1.0", control_targets=tuple(controls))
 
     def prepare() -> tuple[DiskSpace, Session]:
         prepare_directory(directory)
-        disk = DiskSpace.measure(directory)
-        preview = estimate_resources(config, disk)
+        disk, export_disk = measure_recording_disks(directory, export_directory)
+        preview = estimate_resources(config, disk, export_disk=export_disk)
         if not preview.fits:
             raise ValueError(
                 "Recording exceeds limits: " + ", ".join(preview.violations)
@@ -286,9 +328,14 @@ async def run_recording(
 
     disk, session = await asyncio.to_thread(prepare)
     async with RecordingWriter(
-        directory, session.metadata, config.snapshot()
+        directory,
+        session.metadata,
+        config.snapshot(),
+        execution=(clock().utc, execution),
     ) as writer:
-        scheduler = Scheduler(config, clock, disk=disk, control_targets=control_targets)
+        # Deliver cancellation queued during startup before admitting any work.
+        await asyncio.sleep(0)
+        scheduler = Scheduler(config, clock, disk=disk, control_targets=controls)
         recording = _Recording(
             session, writer, scheduler, clock, execute or demo, sleep_ms
         )
