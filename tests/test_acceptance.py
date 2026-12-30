@@ -6,9 +6,11 @@ import sqlite3
 import unittest
 from collections import Counter
 from contextlib import closing
+from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from uuid import UUID
 
 from comon.budgets import DiskSpace, estimate_resources
 from comon.configuration import parse_configuration
@@ -18,7 +20,7 @@ from comon.scheduler import Scheduler
 from comon.storage import RecordingStore, open_store
 from comon.storage.export import export_session
 from comon.storage.importer import import_session
-from comon.timing import FakeClock
+from comon.timing import FakeClock, Quality
 
 DAY = 86400
 DISK = DiskSpace(10**10, 8 * 10**9)
@@ -143,6 +145,174 @@ class DayTests(unittest.TestCase):
 
 
 class RecordingDayTests(unittest.IsolatedAsyncioTestCase):
+    def assert_database_integrity(self, directory):
+        with closing(sqlite3.connect(directory / "recordings.sqlite3")) as db:
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    async def test_interrupted_recording_after_lookup_retry_and_suspend(self):
+        settings = parse_configuration(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "duration_s": 70,
+                    "targets": [
+                        {"id": "site", "host": "a.example.com", "families": [4]}
+                    ],
+                    "probes": [
+                        {
+                            "id": "tcp",
+                            "targets": ["site"],
+                            "interval_s": 20,
+                            "max_attempts": 2,
+                        }
+                    ],
+                }
+            )
+        )
+        clock = FakeClock()
+        origin = clock.read().utc
+        first_measured = asyncio.Event()
+        interrupt = asyncio.Event()
+        calls = []
+        cleanup = []
+
+        async def execute(work, result):
+            probe = work.operation.probe_id
+            calls.append((probe, work.attempt, work.start_ms, work.address))
+            if probe == "resolve":
+                if work.scheduled_ms == 0 and work.attempt == 1:
+                    # A timed-out answer must never authorize the dependent TCP.
+                    result.addresses = ("8.8.8.8",)
+                    try:
+                        await asyncio.Event().wait()
+                    finally:
+                        cleanup.append(clock.now_ms)
+                        clock.advance(251)
+                result.addresses = ("1.1.1.1", "8.8.8.8")
+            elif work.scheduled_ms == 40000 and work.attempt == 1:
+                result.outcome = Outcome.REFUSAL
+                result.retry = True
+                return
+            elif work.scheduled_ms == 60000:
+                interrupt.set()
+                await asyncio.Event().wait()
+            else:
+                result.values["tcp.connect"] = 1
+                first_measured.set()
+            result.outcome = Outcome.SUCCESS
+
+        async def sleep(ms):
+            if interrupt.is_set():
+                await asyncio.Event().wait()
+            if first_measured.is_set() and not clock.read().suspended_ms:
+                clock.suspend(15000)
+            else:
+                clock.advance(ms)
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            source, bundle, copy = root / "source", root / "bundle", root / "copy"
+            task = asyncio.create_task(
+                run_recording(
+                    source,
+                    settings,
+                    execute=execute,
+                    clock=clock.read,
+                    sleep_ms=sleep,
+                    control_targets={"site"},
+                )
+            )
+            try:
+                await asyncio.wait_for(interrupt.wait(), 5)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 5)
+
+            self.assertEqual(cleanup, [5000])
+            self.assertEqual(
+                calls,
+                [
+                    ("resolve", 1, 0, None),
+                    ("resolve", 2, 5251, None),
+                    ("tcp", 1, 7251, "1.1.1.1"),
+                    ("resolve", 1, 40000, None),
+                    ("tcp", 1, 42000, "1.1.1.1"),
+                    ("tcp", 2, 44000, "8.8.8.8"),
+                    ("resolve", 1, 60000, None),
+                    ("tcp", 1, 62000, "1.1.1.1"),
+                ],
+            )
+            # Check finalization before opening the store could recover the session.
+            with closing(sqlite3.connect(source / "recordings.sqlite3")) as db:
+                ((session_id, status),) = db.execute(
+                    "SELECT session_id, status FROM sessions"
+                )
+            self.assertEqual(status, "interrupted")
+            key = UUID(session_id)
+            with open_store(source) as store:
+                rows = list(store.observations(key))
+            self.assertEqual(
+                [row.outcome for row in rows],
+                [
+                    Outcome.SUCCESS,
+                    Outcome.SKIPPED,
+                    Outcome.REFUSAL,
+                    Outcome.SUCCESS,
+                    Outcome.CANCELLED,
+                ],
+            )
+            first, gap, failure, retry, cancelled = rows
+            self.assertEqual(first.timing.lateness_ms, 7251)
+            self.assertFalse(gap.attempted)
+            self.assertIn(Quality.SUSPEND, gap.timing.flags)
+            self.assertEqual(
+                [row.timing.scheduled_utc for row in rows],
+                [origin + timedelta(seconds=t) for t in (0, 20, 40, 40, 60)],
+            )
+            retry.validate_retry(failure)
+            self.assertEqual(retry.retry_of_sequence, failure.sequence)
+            self.assertEqual(first.values, retry.values)
+            self.assertEqual(retry.values, {"tcp.connect": 1})
+            self.assertTrue(cancelled.attempted)
+
+            export_session(source, key, bundle)
+            events = [
+                json.loads(line)
+                for line in (bundle / "events.jsonl").read_bytes().splitlines()
+            ]
+            self.assertEqual(
+                [e["kind"] for e in events],
+                ["execution_metadata", "suppression", "suppression"],
+            )
+            for event in events[1:]:
+                details = event["details"]
+                self.assertEqual(details["reason"], "suspend")
+                self.assertEqual(details["scheduled_ms"], 20000)
+                self.assertEqual(details["count"], 1)
+            self.assertEqual(
+                {
+                    e["details"]["probe_id"]: e["details"]["sequence"]
+                    for e in events[1:]
+                },
+                {"resolve": None, "tcp": gap.sequence},
+            )
+            self.assertEqual(import_session(bundle, copy), key)
+            for directory in (source, copy):
+                with open_store(directory) as store:
+                    self.assertEqual(store.session_status(key), "interrupted")
+                    self.assertEqual(
+                        store.execution_metadata(key).control_targets, ("site",)
+                    )
+                    self.assertEqual(list(store.observations(key)), rows)
+                self.assert_database_integrity(directory)
+            export_session(copy, key, root / "again")
+            self.assertEqual(
+                (root / "again/events.jsonl").read_bytes(),
+                (bundle / "events.jsonl").read_bytes(),
+            )
+
     async def test_control_policy_survives_contention_and_transfer(self):
         settings = plan(8, 8).model_copy(update={"duration_s": 3})
         with TemporaryDirectory() as temp:
@@ -272,13 +442,7 @@ class RecordingDayTests(unittest.IsolatedAsyncioTestCase):
             with open_store(root / "copy") as store:
                 self.assertEqual(list(store.observations(key)), rows)
             for source in (directory, root / "copy"):
-                with closing(sqlite3.connect(source / "recordings.sqlite3")) as db:
-                    self.assertEqual(
-                        db.execute("PRAGMA integrity_check").fetchall(), [("ok",)]
-                    )
-                    self.assertEqual(
-                        db.execute("PRAGMA foreign_key_check").fetchall(), []
-                    )
+                self.assert_database_integrity(source)
 
     async def test_disk_pressure_stops_busy_recording_and_keeps_prior_commit(self):
         clock = FakeClock()
