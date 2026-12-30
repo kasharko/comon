@@ -28,7 +28,8 @@ jobs:
       - run: uv run --locked mypy src
       - run: uv run --locked pytest -m "not live and not browser"
       - run: uv build --wheel --out-dir build
-      - if: matrix.python == '3.13'
+      - name: Export legacy and selective synthetic sessions
+        if: matrix.python == '3.13'
         run: uv run --locked python tests/transfer.py export build/transfer
       - uses: actions/upload-artifact@v4
         if: matrix.python == '3.13'
@@ -59,6 +60,7 @@ jobs:
   transfer:
     needs: test
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
@@ -78,4 +80,5 @@ jobs:
         with:
           name: synthetic-${{ matrix.source }}
           path: build/transfer
-      - run: uv run --locked python tests/transfer.py import build/transfer
+      - name: Verify and re-import all sessions from ${{ matrix.source }}
+        run: uv run --locked python tests/transfer.py import build/transfer

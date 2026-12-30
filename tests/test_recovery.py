@@ -167,16 +167,43 @@ with open_store(Path(sys.argv[1])) as reader:
 
     def test_upgrade_keeps_verified_private_backup_and_legacy_settings(self) -> None:
         self.make_v1()
+        # Populate the original schema directly so the current writer cannot
+        # normalize away differences before the migration is exercised.
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("INSERT INTO targets VALUES (?, 'fixture')", (str(self.key),))
+            db.execute(
+                """INSERT INTO attempts VALUES (
+                    ?, 1, 'fixture', '2000-01-01T00:00:00.000000Z', 'demo', '1',
+                    1, NULL, 'tls_error', 'connected', '2000-01-01T00:01:00Z',
+                    '2000-01-01T00:00:58.015000Z', 15, 0,
+                    '["clock_jump","suspend_resume","sync_unknown"]',
+                    'reuse', '2001:db8::1', 6, 'test-ü', 'A', 0, 0
+                )""",
+                (str(self.key),),
+            )
+            db.executemany(
+                "INSERT INTO metric_values VALUES (?, 1, ?, ?, 'ms', ?)",
+                [
+                    (str(self.key), 0, "demo.connect", 0),
+                    (str(self.key), 1, "demo.total", None),
+                ],
+            )
         for _ in range(2):
             with open_store(self.directory) as store:
                 self.assertEqual(store.session_status(self.key), "unknown")
                 self.assertEqual(store.configuration(self.key), {})
+                self.assertIsNone(store.execution_metadata(self.key))
+                self.assertEqual(list(store.observations(self.key)), [self.sample])
         (backup,) = self.directory.glob("recordings-v1-*.sqlite3")
         if os.name == "posix":
             self.assertEqual(backup.stat().st_mode & 0o077, 0)
         with closing(sqlite3.connect(backup)) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1,))
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM attempts").fetchone(), (1,)
+            )
             self.assertEqual(
                 db.execute("SELECT session_id FROM sessions").fetchone(),
                 (str(self.key),),

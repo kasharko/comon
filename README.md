@@ -556,6 +556,27 @@ uv run --locked pytest -m "not live and not browser"
 uv build --wheel --out-dir build-codex
 ```
 
+### Synthetic transfer checks
+
+The Windows and Linux CI jobs exchange three private synthetic bundles.
+`legacy` starts with a schema 1.0 bundle exported by revision `9ed77c0`
+before control policies were recorded. Its checksums depend on the exact
+file bytes in `tests/fixtures/transfer-9ed77c0/`. The schema 1.1 bundles
+`empty` and `selected` cover an explicit empty policy and an interrupted
+session with a selected control. Both include selective retention, a
+successful retry, a linked skip and an aggregated overflow event.
+
+To repeat the exchange locally, choose a new directory under an existing
+parent. The import check re-exports each session, compares both JSONL files
+byte for byte and imports the result again.
+
+```sh
+uv run --locked python tests/transfer.py export build-codex/transfer
+uv run --locked python tests/transfer.py import build-codex/transfer
+```
+
+### Recording acceptance checks
+
 To repeat the two simulated days and the real-time commit checks locally, run
 
 ```sh
