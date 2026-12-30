@@ -368,7 +368,11 @@ require an explicitly supplied synthetic executor. No live adapter is enabled.
 
 The recorder measures duration from executor entry to exit. A delay in
 processing a finished result cannot turn an on-time success into a timeout.
-Work that expires before executor entry is skipped.
+Work that expires before executor entry is skipped. If the clock reports
+suspend between dispatch and entry, the recorder skips the operation with
+reason `suspend`, even if the deadline also passed. A skipped retry links
+to the original failure. Suspend during execution cancels the attempt, and
+results completed before suspend keep their outcome and duration.
 
 A probe updates its `ProbeResult` as stages finish. Timeouts keep partial
 values and can retry within the configured attempt count. Other failures

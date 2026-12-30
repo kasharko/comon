@@ -58,7 +58,7 @@ class _Execution:
 class _Attempt:
     work: Dispatch
     parent: Observation | None
-    task: asyncio.Task[_Execution | None]
+    task: asyncio.Task[_Execution | Skipped]
 
 
 def _connection(op: PlannedOperation, address: str | None = None) -> Connection:
@@ -128,11 +128,17 @@ class _Recording:
             )
         )
 
-    async def _execute(self, work: Dispatch) -> _Execution | None:
-        result = ProbeResult()
+    async def _execute(self, work: Dispatch) -> _Execution | Skipped:
         start = self.clock()
+        # The scheduler discards pending releases on suspend, so the anchor
+        # and dispatch share a suspend counter. Check it before the deadline.
+        if start.suspended_ms != work.anchor.suspended_ms:
+            return Skipped(work.operation, work.scheduled_ms, "suspend", work.anchor)
         if self.scheduler.elapsed(start) >= work.deadline_ms:
-            return None
+            return Skipped(
+                work.operation, work.scheduled_ms, "missed_deadline", work.anchor
+            )
+        result = ProbeResult()
         try:
             await self.execute(work, result)
         except asyncio.CancelledError:
@@ -148,13 +154,14 @@ class _Recording:
         attempt = self.active.pop(key)
         work = attempt.work
         op = work.operation
-        execution = None if attempt.task.cancelled() else attempt.task.result()
-        if execution is None:
-            reason = "cancelled" if attempt.task.cancelled() else "missed_deadline"
+        execution = (
+            Skipped(op, work.scheduled_ms, "cancelled", work.anchor)
+            if attempt.task.cancelled()
+            else attempt.task.result()
+        )
+        if isinstance(execution, Skipped):
             self.scheduler.finish(key, success=False)
-            self.suppress(
-                Skipped(op, work.scheduled_ms, reason, work.anchor), attempt.parent
-            )
+            self.suppress(execution, attempt.parent)
             return
         start, finish, result = execution.start, execution.finish, execution.result
         if finish.suspended_ms != start.suspended_ms:

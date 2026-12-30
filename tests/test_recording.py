@@ -262,6 +262,50 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         (event,) = self.events(report)
         self.assertEqual(event["details"]["sequence"], missed.sequence)
 
+    async def test_suspend_between_dispatch_and_entry_skips_unstarted_work(self):
+        settings = self.remote(
+            duration_s=1,
+            targets=[{"id": "site", "host": "1.1.1.1", "families": [4]}],
+            probes=[{"id": "demo"}, {"id": "tcp", "targets": ["site"]}],
+        )
+        entries = []
+        scheduled = self.clock.read().utc
+
+        async def execute(work, result):
+            entries.append(work.operation.probe_id)
+            if len(entries) == 1:
+                self.clock.suspend(50)
+            result.outcome = Outcome.SUCCESS
+
+        report = await self.record(settings, execute=execute)
+        self.assertEqual(entries, ["demo"])
+        ran, skipped = self.read(report)
+        self.assertEqual(ran.outcome, Outcome.CANCELLED)
+        self.assertEqual(skipped.probe_id, "tcp")
+        self.assertEqual(skipped.outcome, Outcome.SKIPPED)
+        self.assertEqual(skipped.timing.scheduled_utc, scheduled)
+        self.assertIn(Quality.SUSPEND, skipped.timing.flags)
+        self.assertIsNone(skipped.timing.start_utc)
+        self.assertIsNone(skipped.timing.finish_utc)
+        self.assertIsNone(skipped.timing.duration_ms)
+        self.assertIsNone(skipped.timing.lateness_ms)
+        (event,) = self.events(report)
+        self.assertEqual(event["details"]["reason"], "suspend")
+        self.assertEqual(event["details"]["sequence"], skipped.sequence)
+
+    async def test_suspend_after_completion_preserves_success(self):
+        async def execute(work, result):
+            self.clock.advance(10)
+            result.outcome = Outcome.SUCCESS
+            asyncio.get_running_loop().call_soon(self.clock.suspend, 1200)
+
+        report = await self.record(config(max_attempts=2), execute=execute)
+        (row,) = self.read(report)
+        self.assertEqual(row.outcome, Outcome.SUCCESS)
+        self.assertEqual(row.timing.duration_ms, 10)
+        self.assertNotIn(Quality.SUSPEND, row.timing.flags)
+        self.assertEqual(report.stats.events, 0)
+
     async def test_delayed_processing_preserves_success_and_duration(self):
         async def execute(work, result):
             self.clock.advance(10)
@@ -937,6 +981,84 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
             preview["assumptions"]["event_bytes_per_attempt"],
             len(json.dumps(event).encode()),
         )
+
+    async def test_suspend_before_retry_entry_preserves_parent_across_end(self):
+        settings = self.remote(
+            duration_s=3,
+            targets=[{"id": "site", "host": "1.1.1.1", "families": [4]}],
+            probes=[
+                {"id": "demo", "interval_s": 2},
+                {"id": "tcp", "targets": ["site"], "max_attempts": 2},
+            ],
+        )
+        attempts = []
+
+        async def execute(work, result):
+            if work.operation.probe_id == "tcp":
+                attempts.append(work.attempt)
+                result.outcome = Outcome.REFUSAL
+                result.retry = True
+            else:
+                # The second demo and the TCP retry are dispatched together.
+                if work.scheduled_ms == 2000:
+                    self.clock.suspend(1100)
+                result.outcome = Outcome.SUCCESS
+
+        report = await self.record(settings, execute=execute)
+        self.assertEqual(attempts, [1])
+        (parent,) = [row for row in self.read(report) if row.probe_id == "tcp"]
+        self.assertEqual(parent.outcome, Outcome.REFUSAL)
+        (event,) = self.events(report)
+        details = event["details"]
+        self.assertEqual(details["reason"], "suspend")
+        self.assertEqual(details["retry_of_sequence"], parent.sequence)
+        self.assertIsNone(details["sequence"])
+        self.assertEqual(details["scheduled_ms"], 0)
+
+    async def test_suspend_while_retry_waits_for_cooldown(self):
+        settings = self.remote(
+            targets=[{"id": "site", "host": "1.1.1.1", "families": [4]}]
+        )
+
+        async def sleep(ms):
+            if not self.clock.read().suspended_ms:
+                self.clock.suspend(50)
+            else:
+                self.clock.advance(ms)
+
+        async def execute(work, result):
+            result.outcome = Outcome.REFUSAL
+            result.retry = True
+
+        report = await run_recording(
+            self.directory,
+            settings,
+            clock=self.clock.read,
+            sleep_ms=sleep,
+            execute=execute,
+        )
+        (parent,) = self.read(report)
+        self.assertEqual(parent.outcome, Outcome.REFUSAL)
+        (event,) = self.events(report)
+        self.assertEqual(event["details"]["reason"], "suspend")
+        self.assertEqual(event["details"]["retry_of_sequence"], parent.sequence)
+
+    async def test_suspend_during_timeout_cleanup_prevents_retry(self):
+        async def execute(work, result):
+            result.retry = True
+            try:
+                await asyncio.Event().wait()
+            finally:
+                self.clock.suspend(50)
+
+        report = await self.record(
+            config(timeout_ms=100, max_attempts=2), execute=execute
+        )
+        (row,) = self.read(report)
+        self.assertEqual(row.outcome, Outcome.CANCELLED)
+        self.assertIn(Quality.SUSPEND, row.timing.flags)
+        self.assertEqual(row.timing.duration_ms, 100)
+        self.assertEqual(report.stats.events, 0)
 
     async def test_active_probe_cancelled_on_suspend_is_not_retried(self):
         async def sleep(ms):
