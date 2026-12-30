@@ -590,4 +590,8 @@ then compares the original SQLite observations with an imported copy.
 The short real-time test checks that a second SQLite connection sees new
 commits while samples are still arriving.
 
-The wheel requires Pydantic 2.12 or later within major version 2. After installation, run `comon --help` or `comon demo`.
+The wheel requires Pydantic 2.12 or later within major version 2 and psutil
+7.2 or later within major version 7. The passive interface reader uses psutil
+to read link status and raw byte and error counters on a worker thread.
+A down interface or missing counters break the measurement baseline.
+The synthetic demo does not call the reader. After installation, run `comon --help` or `comon demo`.
