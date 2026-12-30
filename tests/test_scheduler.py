@@ -290,6 +290,84 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual([skip.reason for skip in step.skipped], ["recording_limit"])
         self.assertEqual(scheduler.reserved_database_bytes, limit)
 
+    def test_disk_reservation_survives_cleanup_until_commit_and_refresh(self):
+        config = settings(interval=10, attempts=2, duration=10)
+        preview = estimate_resources(config, DISK)
+        high = preview.conservative
+        traffic, cost = attempt_cost(preview.plan.operations[0])
+        floor = DISK.reserve + high.wal_bytes + high.log_bytes
+        for spare, committed in ((0, False), (1, False), (0, True)):
+            with self.subTest(spare=spare, committed=committed):
+                scheduler = self.make(config)
+                (first,) = scheduler.advance().starts
+                before_retry = scheduler.reserved_database_bytes
+                self.clock.advance(5000)
+                # Setup is on disk. The active attempt still needs its space.
+                pressure = DiskSpace(DISK.total, floor + 2 * cost + spare)
+                self.assertEqual(scheduler.advance(disk=pressure).cancel, (first.id,))
+                self.clock.advance(251)
+                self.assertTrue(scheduler.finish(first.id, success=False, retry=True))
+                # While the failed sample is queued the old reservation must stand.
+                # After commit, model actual growth one byte below the estimate.
+                fresh = (
+                    DiskSpace(DISK.total, pressure.free - cost + 1)
+                    if committed
+                    else None
+                )
+                step = scheduler.advance(disk=fresh)
+                if committed or spare:
+                    (retry,) = step.starts
+                    self.assertEqual(retry.attempt, 2)
+                    self.assertEqual(
+                        scheduler.reserved_database_bytes, high.database_bytes
+                    )
+                    self.assertEqual(scheduler.estimated_traffic_bytes, 2 * traffic)
+                    scheduler.finish(retry.id)
+                else:
+                    self.assertFalse(step.starts)
+                    self.assertEqual([s.reason for s in step.skipped], ["disk"])
+                    self.assertEqual(scheduler.reserved_database_bytes, before_retry)
+                    self.assertEqual(scheduler.estimated_traffic_bytes, traffic)
+
+    def test_lookup_and_tcp_retries_charge_observed_excess_once(self):
+        for excess, headroom in ((0, 0), (1, 0), (1, 1)):
+            with self.subTest(excess=excess, headroom=headroom):
+                config = settings(
+                    names=True,
+                    interval=20,
+                    duration=10,
+                    attempts=2,
+                    daily_traffic_bytes=3072 + headroom,
+                )
+                scheduler = self.make(config)
+                (lookup,) = scheduler.advance().starts
+                scheduler.finish(lookup.id, retry=True, observed_bytes=512 + excess)
+                self.clock.advance(2000)
+                (retry,) = scheduler.advance().starts
+                self.assertEqual(
+                    (retry.operation.probe_id, retry.attempt), ("resolve", 2)
+                )
+                scheduler.finish(retry.id, addresses=("1.1.1.1",), observed_bytes=512)
+                self.clock.advance(2000)
+                (tcp,) = scheduler.advance().starts
+                scheduler.finish(tcp.id, retry=True, observed_bytes=100)
+                self.clock.advance(2000)
+                step = scheduler.advance()
+                self.assertEqual(scheduler.observed_traffic_bytes, 1124 + excess)
+                if excess > headroom:
+                    self.assertFalse(step.starts)
+                    self.assertEqual(
+                        [s.reason for s in step.skipped], ["daily_traffic"]
+                    )
+                    self.assertEqual(scheduler.estimated_traffic_bytes, 2048)
+                else:
+                    (last,) = step.starts
+                    self.assertEqual(
+                        (last.operation.probe_id, last.attempt), ("tcp", 2)
+                    )
+                    self.assertEqual(scheduler.estimated_traffic_bytes, 3072)
+                    scheduler.finish(last.id)
+
     def test_retry_uses_both_limiters_and_budget(self):
         scheduler = self.make(settings(attempts=2))
         first = scheduler.advance().starts[0]

@@ -66,6 +66,19 @@ class BudgetTests(unittest.TestCase):
             result.conservative.daily_traffic_bytes, result.conservative.traffic_bytes
         )
 
+    def test_wal_window_includes_lookup_suppressions_and_retries(self):
+        for duration, releases in ((1, 1), (60, 3), (61, 3)):
+            with self.subTest(duration=duration):
+                result = preview_recording(tcp(duration, attempts=2), Path("."))
+                costs = result["assumptions"]
+                base = costs["wal_base_bytes"]
+                # Each of two targets can write a lookup event and a TCP row.
+                writes = 2 * releases * 2 * costs["wal_bytes_per_write"]
+                self.assertEqual(result["scheduled"]["wal_bytes"], base + writes)
+                self.assertEqual(
+                    result["conservative"]["wal_bytes"], (base + 2 * writes) * 3 // 2
+                )
+
     def test_daily_limit_is_not_whole_run_limit(self):
         day = estimate_resources(tcp(86400), DISK).conservative.traffic_bytes
         plan = tcp(2 * 86400, daily_traffic_bytes=day)

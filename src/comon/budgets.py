@@ -110,10 +110,11 @@ def _estimate(plan: MeasurementPlan, duration: int, *, conservative: bool) -> Es
             * attempts
             * _TRAFFIC[op.probe_id]
         )
+        # A suppressed prerequisite writes an event even without an observation.
+        writes += min(starts, count_starts(_WAL_WINDOW_S, op.interval_s)) * attempts
         if op.requested:
             rows += count
             metrics += count * len(op.retain)
-            writes += min(starts, count_starts(_WAL_WINDOW_S, op.interval_s)) * attempts
 
     def allowance(size: int) -> int:
         return (3 * size + 1) // 2 if conservative else size

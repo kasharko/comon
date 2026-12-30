@@ -146,7 +146,10 @@ SQLite growth includes rows, retained metrics, indexes, events and fixed
 costs. Export size estimates JSON lines and the manifest separately.
 Peak space includes logs, the SQLite write-ahead log (WAL), one staged
 export and 1 MiB of export headroom. The WAL allowance assumes a 60-second
-live export window. Longer snapshots can require more space. Separate
+live export window. It budgets 64 KiB per possible operation in that window,
+including setup lookups that can write suppression events. The conservative
+estimate includes retries and the storage margin. Successful setup lookups
+do not create measurement rows. Longer snapshots can require more space. Separate
 volumes must each preserve the larger of 512 MiB and 5% of capacity.
 
 For a planned export, pass the same existing parent directory as
@@ -199,17 +202,30 @@ is a sorted tuple of unique target IDs. An empty tuple means no slot was
 reserved. The selection leaves the configuration hash and experiment arms
 unchanged.
 
-Each start reserves estimated traffic and database space, leaving room for
-logs and the WAL. Reported traffic above the estimate reduces the remaining
-24-hour allowance.
+Each dispatch reserves estimated traffic and database space before executor
+entry. A retry needs its own reservation. If admitted work expires or is
+cancelled before entry, its estimated charges remain in place and the skip
+can still require storage. It adds no observed traffic.
+
+`estimated_traffic_bytes` tracks dispatch estimates in the rolling 24-hour
+window. `observed_traffic_bytes` totals bytes reported across the whole run.
+Only the excess above each remote attempt's estimate is charged additionally,
+for 24 hours from acknowledgement. Smaller reports do not refund the estimate.
 
 The initial disk reading precedes database setup. Pass a fresh reading to
 `advance(disk=...)` when it reflects setup and writes for finished attempts.
 The scheduler still reserves space for active attempts, including those
 awaiting cleanup, and for every new start until the next reading. If writes
-are queued, wait for them to reach disk before refreshing. The recording
-limit always counts estimated growth over the entire run. The built-in
-recorder uses the initial reading and SQLite checks actual space before writes.
+are queued, wait for them to reach disk before refreshing. The built-in
+recorder uses the initial reading and SQLite checks free space before writes.
+
+`reserved_database_bytes` includes the setup allowance and all admitted
+attempts across the run. A disk refresh never resets this cumulative estimate.
+The writer independently checks actual database growth using SQLite page count
+times page size, including the pending transaction. If a batch would put the
+database above its initial size plus the recording limit, the batch rolls back
+and earlier commits remain intact. Logs, WAL and export staging have separate
+space allowances.
 
 A missed wake by more than 250 ms drops stale work. A retry keeps the original
 scheduled time, but its wait in the queue begins when cleanup is acknowledged.

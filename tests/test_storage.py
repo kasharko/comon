@@ -396,6 +396,25 @@ class StorageTests(unittest.TestCase):
                 store.execution_metadata(session.metadata.session_id), empty
             )
 
+    def test_growth_limit_uses_sqlite_pages_and_rolls_back_growth(self) -> None:
+        with open_store(self.directory) as store:
+            store.create_session(self.session, {})
+            store.save(self.first)
+            pages = store._db.execute("PRAGMA page_count").fetchone()[0]
+            size = store._db.execute("PRAGMA page_size").fetchone()[0]
+            self.assertEqual(store._database_bytes(), pages * size)
+            store.limit_growth(0)
+            # The next batch must allocate new pages, even before a WAL checkpoint.
+            with self.assertRaisesRegex(OSError, "growth limit"):
+                store.save_batch(
+                    [replace(self.first, sequence=i) for i in range(2, 102)]
+                )
+            self.assertEqual(store._database_bytes(), pages * size)
+        with open_store(self.directory) as store:
+            self.assertEqual(
+                list(store.observations(self.session.session_id)), [self.first]
+            )
+
     def test_partial_write_rolls_back(self) -> None:
         with open_store(self.directory) as store:
             store.create_session(self.session, {})

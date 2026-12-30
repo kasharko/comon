@@ -252,8 +252,18 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
             self.clock.advance(100)
             result.outcome = Outcome.SUCCESS
 
-        report = await self.record(settings, execute=execute)
-        self.assertEqual(len(entries), 1)
+        disk = DiskSpace(10**10, 8 * 10**9)
+        scheduler = Scheduler(settings, self.clock.read, disk=disk)
+        with patch("comon.recording.Scheduler", return_value=scheduler):
+            report = await self.record(settings, execute=execute)
+        self.assertEqual(entries, ["demo"])
+        # TCP was admitted but never entered. Keep its conservative charges,
+        # including space for the skipped observation, without inventing traffic.
+        high = estimate_resources(settings, disk).conservative
+        self.assertEqual(scheduler.in_flight, 0)
+        self.assertEqual(scheduler.reserved_database_bytes, high.database_bytes)
+        self.assertEqual(scheduler.estimated_traffic_bytes, 1024)
+        self.assertEqual(report.observed_traffic_bytes, 0)
         ran, missed = self.read(report)
         self.assertEqual(ran.probe_id, entries[0])
         self.assertEqual(ran.outcome, Outcome.TIMEOUT)
@@ -633,6 +643,70 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
             disk.total, disk.reserve + high.export_workspace_bytes + 1
         )
         return exports, source, destination
+
+    async def test_preview_and_startup_include_maximum_control_metadata(self):
+        ids = ["t" * 62 + str(i) for i in range(8)]
+        settings = self.remote(
+            duration_s=1,
+            targets=[
+                {"id": key, "host": f"t{i}.example.com", "families": [4]}
+                for i, key in enumerate(ids)
+            ],
+            probes=[{"id": "tcp", "targets": ids, "interval_s": 60, "max_attempts": 2}],
+        )
+        prepare_directory(self.directory)
+        exports = self.directory.parent / "exports"
+        exports.mkdir()
+        disk = DiskSpace(10**10, 8 * 10**9)
+        high = estimate_resources(settings, disk).conservative
+        # Eight targets, lookup and TCP, two attempts, plus one policy event.
+        self.assertEqual(high.event_records, 33)
+
+        async def execute(work, result):
+            result.outcome = Outcome.RESOLUTION_ERROR
+
+        for spare, limit, violation in (
+            (0, 33, "disk"),
+            (1, 32, "export_records"),
+            (1, 33, None),
+        ):
+            available = DiskSpace(disk.total, disk.reserve + high.peak_bytes + spare)
+            with (
+                self.subTest(spare=spare, limit=limit),
+                patch.object(DiskSpace, "measure", return_value=available),
+                patch("comon.budgets.MAX_RECORDS", limit),
+            ):
+                preview = preview_recording(
+                    settings, self.directory, export_directory=exports
+                )
+                self.assertEqual(
+                    preview["violations"], [violation] if violation else []
+                )
+                run = self.record(
+                    settings,
+                    control_targets=ids,
+                    export_directory=exports,
+                    execute=execute,
+                )
+                if violation:
+                    with self.assertRaisesRegex(ValueError, violation):
+                        await run
+                    self.assertFalse((self.directory / "recordings.sqlite3").exists())
+                else:
+                    report = await run
+                    bundle = exports / "bundle"
+                    export_session(self.directory, report.session.session_id, bundle)
+                    policy, *events = (
+                        (bundle / "events.jsonl").read_bytes().splitlines(keepends=True)
+                    )
+                    self.assertEqual(
+                        json.loads(policy)["details"]["control_targets"], ids
+                    )
+                    self.assertLessEqual(
+                        len(policy), preview["assumptions"]["execution_event_bytes"]
+                    )
+                    self.assertEqual(len(events), report.stats.events)
+                    self.assertLessEqual(len(events) + 1, high.event_records)
 
     async def test_separate_export_volume_matches_preview_without_saving_path(self):
         settings = config()
