@@ -133,10 +133,24 @@ class StorageTests(unittest.TestCase):
                     key = first.session.session_id
                     store.save(first)
                     second = replace(first, sequence=2)
+                    event = Suppression(
+                        first.session,
+                        FakeClock().read().utc,
+                        "rate_limit",
+                        "demo",
+                        "fixture",
+                        6,
+                        0,
+                        retry_of_sequence=2,
+                    )
                     invalid = replace(first, sequence=3, metrics=metrics)
                     with self.assertRaisesRegex(ValueError, "retention"):
-                        store.save_batch([second, invalid])
+                        store.save_batch([second, event, invalid])
                     self.assertEqual(list(store.observations(key)), [first])
+                    self.assertEqual(
+                        store._db.execute("SELECT COUNT(*) FROM events").fetchone()[0],
+                        0,
+                    )
                     store.save(second)
 
                 export_session(root / "source", key, root / "bundle")
@@ -171,7 +185,12 @@ class StorageTests(unittest.TestCase):
                 with self.subTest(changes=changes), self.assertRaises(ValueError):
                     store.save_batch([replace(event, **changes)])
             with self.assertRaisesRegex(ValueError, "failed attempt"):
-                store.save_batch([self.retry, replace(event, retry_of_sequence=2)])
+                store.save_batch(
+                    [event, self.retry, replace(event, retry_of_sequence=2)]
+                )
+            self.assertEqual(
+                store._db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 0
+            )
             self.assertEqual(
                 list(store.observations(self.session.session_id)), [self.first]
             )
@@ -266,6 +285,77 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(len(events.splitlines()), 4)
         self.assertEqual((root / "again" / "events.jsonl").read_bytes(), events)
 
+    def test_export_inside_mixed_batch_sees_only_previous_commit(self) -> None:
+        root = self.directory.parent
+        key = self.session.session_id
+        now = FakeClock().read()
+        suppressed = Suppression(
+            self.session,
+            now.utc,
+            "rate_limit",
+            "demo",
+            "fixture",
+            6,
+            0,
+            retry_of_sequence=1,
+        )
+        failure = replace(self.first, sequence=2)
+        retry = replace(self.retry, sequence=3, retry_of_sequence=2)
+        skipped = replace(
+            self.first,
+            sequence=4,
+            outcome=Outcome.SKIPPED,
+            last_stage=Stage.NONE,
+            timing=Timing.capture(now),
+            connection=Connection("demo", Arm.CONTROL),
+            metrics=tuple(replace(metric, value=None) for metric in self.first.metrics),
+        )
+        gap = Suppression(
+            self.session, now.utc, "suspend", "demo", None, None, 1000, skipped=skipped
+        )
+        with open_store(self.directory) as store:
+            store.create_session(self.session, {})
+            store.save_batch([self.first, suppressed])
+            check_growth = store._check_growth
+
+            def export_before_commit():
+                check_growth()
+                self.assertTrue(store._db.in_transaction)
+                self.assertEqual(
+                    store._db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 2
+                )
+                export_session(self.directory, key, root / "during")
+
+            with patch.object(store, "_check_growth", export_before_commit):
+                store.save_batch([failure, retry, gap])
+        export_session(self.directory, key, root / "after")
+
+        for name, expected in (
+            ("during", [self.first]),
+            ("after", [self.first, failure, retry, skipped]),
+        ):
+            bundle = root / name
+            manifest = json.loads((bundle / "manifest.json").read_bytes())
+            self.assertEqual(manifest["sequence_cutoff"], expected[-1].sequence)
+            events = [
+                json.loads(line)["details"]
+                for line in (bundle / "events.jsonl").read_bytes().splitlines()
+            ]
+            self.assertEqual(len(events), 1 if name == "during" else 2)
+            self.assertEqual(events[0]["retry_of_sequence"], 1)
+            if name == "after":
+                self.assertEqual(events[1]["sequence"], skipped.sequence)
+            copy = root / f"{name}-copy"
+            self.assertEqual(import_session(bundle, copy), key)
+            with open_store(copy) as reader:
+                self.assertEqual(list(reader.observations(key)), expected)
+                self.assertEqual(
+                    reader._db.execute("PRAGMA integrity_check").fetchone()[0], "ok"
+                )
+                self.assertEqual(
+                    reader._db.execute("PRAGMA foreign_key_check").fetchall(), []
+                )
+
     def test_execution_metadata_is_atomic_and_validated(self) -> None:
         config = parse_configuration('{"schema_version":"1.0","probes":[]}')
         session = Session(self.session.device_id, config, synthetic=True)
@@ -293,6 +383,18 @@ class StorageTests(unittest.TestCase):
                 store.execution_metadata(session.metadata.session_id)
             with self.assertRaises(KeyError):
                 store.configuration(session.metadata.session_id)
+            with closing(sqlite3.connect(self.path)) as db:
+                for table in ("sessions", "configuration_snapshots", "events"):
+                    self.assertEqual(
+                        db.execute(f"SELECT COUNT(*) FROM {table}").fetchone(), (0,)
+                    )
+                db.execute("DROP TRIGGER reject_policy")
+            store.create_session(
+                session.metadata, config.snapshot(), execution=(now, empty)
+            )
+            self.assertEqual(
+                store.execution_metadata(session.metadata.session_id), empty
+            )
 
     def test_partial_write_rolls_back(self) -> None:
         with open_store(self.directory) as store:

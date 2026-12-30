@@ -84,15 +84,17 @@ class RecordingWriter:
 
     def suppress(self, event: Suppression) -> None:
         """Keep one summary per plan operation and reason under queue pressure."""
-        if not self._enqueue(event):
-            key = (event.reason, event.probe_id, event.target_id, event.family)
-            previous = self._overflow.get(key)
-            self._overflow[key] = replace(
-                previous or event,
-                skipped=None,
-                retry_of_sequence=None if previous else event.retry_of_sequence,
-                count=event.count + (previous.count if previous else 0),
-            )
+        self._enqueue(event)
+
+    def _summarize(self, event: Suppression) -> None:
+        key = (event.reason, event.probe_id, event.target_id, event.family)
+        previous = self._overflow.get(key)
+        self._overflow[key] = replace(
+            previous or event,
+            skipped=None,
+            retry_of_sequence=None if previous else event.retry_of_sequence,
+            count=event.count + (previous.count if previous else 0),
+        )
 
     async def wait_failed(self) -> None:
         await self._failure.wait()
@@ -108,6 +110,9 @@ class RecordingWriter:
             if self._pending >= self._capacity:
                 if isinstance(observation, Observation) or observation.skipped:
                     self._dropped += 1
+                if isinstance(observation, Suppression):
+                    # Register the summary before a concurrent failure counts it.
+                    self._summarize(observation)
                 return False
             self._queue.append((monotonic(), observation))
             self._pending += 1
@@ -201,9 +206,10 @@ class RecordingWriter:
                             self._committed += 1
                         self._pending -= len(batch)
                 # Once stopping, the producer no longer mutates the summaries.
-                for event in self._overflow.values():
-                    store.save_batch([event])
+                for key in tuple(self._overflow):
+                    store.save_batch([self._overflow[key]])
                     with self._condition:
+                        del self._overflow[key]
                         self._events += 1
                 if self._interrupted:
                     store._finish("interrupted")
@@ -211,9 +217,10 @@ class RecordingWriter:
             with self._condition:
                 self._stopping = True
                 self._error = error
-                self._failed = self._pending
+                self._failed = self._pending + len(self._overflow)
                 self._pending = 0
                 self._queue.clear()
+                self._overflow.clear()
             self._loop.call_soon_threadsafe(self._failure.set)
         finally:
             self._ready.set()

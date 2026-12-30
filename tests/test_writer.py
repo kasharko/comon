@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sqlite3
 import threading
 import unittest
@@ -11,8 +12,10 @@ from time import monotonic
 from unittest.mock import patch
 
 from comon.interchange import decode_observation
-from comon.storage import RecordingStore, open_store
+from comon.observations import Outcome, Stage
+from comon.storage import RecordingStore, Suppression, open_store
 from comon.storage.writer import RecordingWriter
+from comon.timing import FakeClock, Timing
 
 
 async def wait_for_event(event: threading.Event) -> None:
@@ -98,6 +101,133 @@ class WriterTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     release.set()
         self.assertEqual(writer.stats.committed, 2)
+
+    def interrupted_events(self):
+        with closing(sqlite3.connect(self.directory / "recordings.sqlite3")) as db:
+            self.assertEqual(
+                db.execute("SELECT status FROM sessions").fetchall(), [("interrupted",)]
+            )
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            rows = db.execute("SELECT details_json FROM events ORDER BY event_id")
+            return [json.loads(raw) for (raw,) in rows]
+
+    async def test_cancel_drains_linked_batch_and_aggregated_overflow(self) -> None:
+        now = FakeClock().read()
+        skipped = replace(
+            self.sample,
+            sequence=2,
+            outcome=Outcome.SKIPPED,
+            last_stage=Stage.NONE,
+            timing=Timing.capture(now),
+            metrics=tuple(
+                replace(metric, value=None) for metric in self.sample.metrics
+            ),
+        )
+        gap = Suppression(
+            self.session,
+            now.utc,
+            "suspend",
+            "demo",
+            "fixture",
+            6,
+            1000,
+            skipped=skipped,
+        )
+        retry = replace(
+            gap, skipped=None, retry_of_sequence=1, reason="rate_limit", scheduled_ms=0
+        )
+        writer = RecordingWriter(self.directory, self.session, {}, capacity=3)
+        release = threading.Event()
+        queued = asyncio.Event()
+        save = RecordingStore.save_batch
+
+        def delayed(store, batch):
+            if not release.wait(5):
+                raise TimeoutError("Writer barrier timed out")
+            save(store, batch)
+
+        async def record():
+            async with writer:
+                try:
+                    self.assertTrue(writer.submit(self.sample))
+                    writer.suppress(retry)
+                    writer.suppress(gap)
+                    for sequence in (3, 4):
+                        writer.suppress(
+                            replace(
+                                gap,
+                                scheduled_ms=(sequence - 1) * 1000,
+                                skipped=replace(skipped, sequence=sequence),
+                            )
+                        )
+                    queued.set()
+                    await asyncio.Event().wait()
+                finally:
+                    release.set()
+
+        with patch.object(RecordingStore, "save_batch", delayed):
+            task = asyncio.create_task(record())
+            await asyncio.wait_for(queued.wait(), 3)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        stats = writer.stats
+        self.assertEqual((stats.committed, stats.events, stats.dropped), (2, 3, 2))
+        self.assertEqual((stats.failed, stats.pending), (0, 0))
+        self.assertEqual(
+            [
+                (event["sequence"], event["retry_of_sequence"], event["count"])
+                for event in self.interrupted_events()
+            ],
+            [(None, 1, 1), (2, None, 1), (None, None, 2)],
+        )
+        self.check_saved([self.sample, skipped])
+
+    async def test_failed_overflow_flush_counts_only_unsaved_summaries(self) -> None:
+        release = threading.Event()
+        save = RecordingStore.save_batch
+        writer = RecordingWriter(self.directory, self.session, {}, capacity=1)
+        event = Suppression(
+            self.session,
+            self.sample.timing.scheduled_utc,
+            "rate_limit",
+            "demo",
+            "fixture",
+            6,
+            0,
+            retry_of_sequence=1,
+        )
+
+        def delayed(store, batch):
+            if not release.wait(5):
+                raise TimeoutError("Writer barrier timed out")
+            if isinstance(batch[0], Suppression) and batch[0].reason == "disk":
+                raise OSError("reserved disk space")
+            save(store, batch)
+
+        with (
+            patch.object(RecordingStore, "save_batch", delayed),
+            self.assertRaisesRegex(OSError, "reserved disk space"),
+        ):
+            async with writer:
+                try:
+                    self.assertTrue(writer.submit(self.sample))
+                    writer.suppress(event)
+                    for reason in ("disk", "disk", "recording_limit"):
+                        writer.suppress(
+                            replace(event, reason=reason, retry_of_sequence=None)
+                        )
+                finally:
+                    release.set()
+
+        stats = writer.stats
+        self.assertEqual((stats.committed, stats.events), (1, 1))
+        self.assertEqual((stats.pending, stats.dropped, stats.failed), (0, 0, 2))
+        (saved,) = self.interrupted_events()
+        self.assertEqual(saved["retry_of_sequence"], 1)
+        self.assertEqual(saved["reason"], "rate_limit")
+        self.check_saved([self.sample])
 
     async def test_partial_batch_commits_while_open(self) -> None:
         done = threading.Event()

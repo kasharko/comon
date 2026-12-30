@@ -400,6 +400,8 @@ A full queue drops the newest sample and increments `dropped`. The writer
 groups overflow notices by operation and reason for saving at shutdown.
 `committed` counts observations, including skipped rows. `events` counts
 suppression events saved by the writer, including overflow summaries.
+If the writer fails, `failed` counts unsaved queue items and each unsaved
+overflow summary once, regardless of how many suppressions it groups.
 The session creation transaction saves execution metadata separately.
 An abrupt exit can lose uncommitted batches and these summaries.
 

@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import subprocess
@@ -12,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from comon.interchange import decode_observation
-from comon.storage import open_store
+from comon.storage import Suppression, open_store
 
 
 class RecoveryTests(unittest.TestCase):
@@ -90,16 +91,37 @@ with open_store(Path(sys.argv[1])) as store:
                     self.assertEqual(list(store.observations(self.key)), [self.sample])
 
     def test_sqlite_full_rolls_back_batch_and_keeps_previous_commit(self) -> None:
+        event = Suppression(
+            self.session,
+            self.sample.timing.scheduled_utc,
+            "rate_limit",
+            "demo",
+            "fixture",
+            6,
+            0,
+            retry_of_sequence=1,
+        )
         with (
             self.assertRaises(sqlite3.OperationalError) as failure,
             open_store(self.directory) as store,
         ):
             store.create_session(self.session, {})
-            store.save(self.sample)
+            store.save_batch([self.sample, event])
             # Refuse file growth without filling the machine's disk.
             store._db.execute("PRAGMA max_page_count=1")
-            store.save_batch([replace(self.sample, sequence=i) for i in range(2, 101)])
+            store.save_batch(
+                [
+                    replace(self.sample, sequence=2),
+                    replace(event, retry_of_sequence=2),
+                    *(replace(self.sample, sequence=i) for i in range(3, 101)),
+                ]
+            )
         self.assertEqual(failure.exception.sqlite_errorcode, sqlite3.SQLITE_FULL)
+        with closing(sqlite3.connect(self.path)) as db:
+            ((raw,),) = db.execute("SELECT details_json FROM events").fetchall()
+            self.assertEqual(json.loads(raw)["retry_of_sequence"], 1)
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
         with open_store(self.directory) as store:
             self.assertEqual(store.session_status(self.key), "interrupted")
             self.assertEqual(list(store.observations(self.key)), [self.sample])
